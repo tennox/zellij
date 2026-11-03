@@ -356,6 +356,11 @@ pub struct SharedEnv {
     pub clients: BTreeSet<ClientId>,
     pub visible_slots: HashMap<ClientId, HashSet<PluginId>>,
     pub last_events: HashMap<(EventType, Option<ClientId>), (Event, Option<SharedKeybinds>)>,
+    /// Render targets that were requested while their pane slot had no geometry
+    /// (rows/columns == 0, e.g. a pane that was just added but not yet laid out). They are
+    /// deferred here instead of being dropped, and flushed by `resize_job` and
+    /// `visibility_job` once geometry is available.
+    pub pending_render_targets: Vec<(PluginId, ClientId)>,
 }
 
 impl SharedEnv {

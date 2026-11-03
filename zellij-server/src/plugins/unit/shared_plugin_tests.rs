@@ -504,3 +504,57 @@ pub fn legacy_plugin_keeps_one_instance_per_client() {
     );
     assert!(screen.renders[&(plugin_id, 1)].starts_with("Rows: "));
 }
+
+#[test]
+#[ignore]
+pub fn pipe_render_deferred_until_slot_gains_geometry() {
+    // a render requested for a pane slot that has no geometry yet (e.g. a pane that
+    // was just added but not laid out) must not be dropped - it is queued and flushed
+    // once the slot gains geometry through a resize
+    let (sender, mut screen, teardown, _temp_folder) = start();
+    let client_id = 1;
+    let _ = sender.send(PluginInstruction::AddClient(client_id));
+    load(&sender, shared_fixture(&[("label", "a")]), 0, client_id);
+    screen.wait_until("slot rendered", |renders| {
+        slots_of_client(renders, client_id).len() == 1
+    });
+    let slot_id = slots_of_client(&screen.renders, client_id)[0];
+    // erase the slot's geometry, simulating a laid-out pane losing its layout
+    let _ = sender.send(PluginInstruction::Resize(slot_id, 0, 0));
+    screen.settle(Duration::from_millis(300));
+    let renders_while_ungeometried = screen.render_log.len();
+    // the plugin asks for a render (RenderResponse::All) - it gets deferred
+    let _ = sender.send(PluginInstruction::CliPipe {
+        pipe_id: "test_deferred_render_pipe".to_owned(),
+        name: "render_all".to_owned(),
+        payload: None,
+        plugin: None, // broadcast
+        args: None,
+        configuration: None,
+        floating: None,
+        pane_id_to_replace: None,
+        pane_title: None,
+        cwd: None,
+        skip_cache: false,
+        cli_client_id: client_id,
+        caller_pane_id: None,
+        caller_tab_id: None,
+    });
+    screen.settle(Duration::from_millis(300));
+    assert_eq!(
+        screen.render_log.len(),
+        renders_while_ungeometried,
+        "pipe render should be deferred while the slot has no geometry, but it rendered: {:?}",
+        screen.render_log
+    );
+    // give the slot geometry again - the deferred render must be flushed without any
+    // further request from the plugin
+    let _ = sender.send(PluginInstruction::Resize(slot_id, 20, 5));
+    screen.wait_until("deferred render flushed after resize", |renders| {
+        renders
+            .get(&(slot_id, client_id))
+            .map(|rendered| field(rendered, "rows") == "5" && field(rendered, "cols") == "20")
+            .unwrap_or(false)
+    });
+    teardown();
+}
