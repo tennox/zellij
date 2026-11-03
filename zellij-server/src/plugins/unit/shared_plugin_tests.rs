@@ -451,6 +451,8 @@ pub fn shared_plugin_slot_commands_are_checked() {
         cli_client_id: client_id,
         plugin_and_client_id: Some((slot_id, client_id)),
         notification_end: None,
+        caller_pane_id: None,
+        caller_tab_id: None,
     });
     screen.wait_until("slot command results rendered", |renders| {
         field(&renders[&(slot_id, client_id)], "self_commands").contains("Err")

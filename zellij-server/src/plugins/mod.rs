@@ -160,6 +160,8 @@ pub enum PluginInstruction {
         cwd: Option<PathBuf>,
         skip_cache: bool,
         cli_client_id: ClientId,
+        caller_pane_id: Option<PaneId>,
+        caller_tab_id: Option<usize>,
     },
     KeybindPipe {
         name: String,
@@ -175,6 +177,8 @@ pub enum PluginInstruction {
         cli_client_id: ClientId,
         plugin_and_client_id: Option<(u32, ClientId)>,
         notification_end: Option<NotificationEnd>,
+        caller_pane_id: Option<PaneId>,
+        caller_tab_id: Option<usize>,
     },
     CachePluginEvents {
         plugin_id: PluginId,
@@ -953,10 +957,13 @@ pub(crate) fn plugin_thread_main(
                 cwd,
                 skip_cache,
                 cli_client_id,
+                caller_pane_id,
+                caller_tab_id,
             } => {
                 let should_float = floating.unwrap_or(true);
                 let mut pipe_messages = vec![];
                 let floating_pane_coordinates = None; // TODO: do we want to allow this?
+                let caller_identity = (caller_pane_id, caller_tab_id);
                 match plugin {
                     Some(plugin_url) => {
                         // send to specific plugin(s)
@@ -974,6 +981,7 @@ pub(crate) fn plugin_thread_main(
                             &name,
                             &payload,
                             &args,
+                            Some(caller_identity),
                             &bus,
                             &mut wasm_bridge,
                             &plugin_aliases,
@@ -988,6 +996,7 @@ pub(crate) fn plugin_thread_main(
                             &name,
                             &payload,
                             &args,
+                            Some(caller_identity),
                             &mut wasm_bridge,
                             &mut pipe_messages,
                         );
@@ -1009,15 +1018,19 @@ pub(crate) fn plugin_thread_main(
                 cli_client_id,
                 plugin_and_client_id,
                 notification_end,
+                caller_pane_id,
+                caller_tab_id,
             } => {
                 let should_float = floating.unwrap_or(true);
                 let mut pipe_messages = vec![];
                 let floating_pane_coordinates = None; // TODO: do we want to allow this?
+                let caller_identity = (caller_pane_id, caller_tab_id);
                 if let Some((plugin_id, client_id)) = plugin_and_client_id {
                     let is_private = true;
                     pipe_messages.push((
                         Some(plugin_id),
                         Some(client_id),
+                        Some(caller_identity),
                         PipeMessage::new(PipeSource::Keybind, name, &payload, &args, is_private),
                     ));
                 } else {
@@ -1038,6 +1051,7 @@ pub(crate) fn plugin_thread_main(
                                 &name,
                                 &payload,
                                 &args,
+                                Some(caller_identity),
                                 &bus,
                                 &mut wasm_bridge,
                                 &plugin_aliases,
@@ -1052,6 +1066,7 @@ pub(crate) fn plugin_thread_main(
                                 &name,
                                 &payload,
                                 &args,
+                                Some(caller_identity),
                                 &mut wasm_bridge,
                                 &mut pipe_messages,
                             );
@@ -1072,6 +1087,10 @@ pub(crate) fn plugin_thread_main(
                 message,
             } => {
                 let mut pipe_messages = vec![];
+                // the caller of a plugin-originated pipe is the plugin's own pane (if it has one)
+                let caller_identity =
+                    crate::route::query_tab_of_pane(&bus.senders, PaneId::Plugin(source_plugin_id))
+                        .map(|caller_tab_id| (Some(PaneId::Plugin(source_plugin_id)), Some(caller_tab_id)));
                 let skip_cache = message
                     .new_plugin_args
                     .as_ref()
@@ -1108,6 +1127,7 @@ pub(crate) fn plugin_thread_main(
                             &message.message_name,
                             &message.message_payload,
                             &Some(message.message_args),
+                            caller_identity,
                             &bus,
                             &mut wasm_bridge,
                             &plugin_aliases,
@@ -1120,6 +1140,7 @@ pub(crate) fn plugin_thread_main(
                         pipe_messages.push((
                             Some(destination_plugin_id),
                             None,
+                            caller_identity,
                             PipeMessage::new(
                                 PipeSource::Plugin(source_plugin_id),
                                 message.message_name,
@@ -1135,6 +1156,7 @@ pub(crate) fn plugin_thread_main(
                         pipe_messages.push((
                             Some(destination_plugin_id),
                             None,
+                            caller_identity,
                             PipeMessage::new(
                                 PipeSource::Plugin(source_plugin_id),
                                 message.message_name,
@@ -1151,6 +1173,7 @@ pub(crate) fn plugin_thread_main(
                             &message.message_name,
                             &message.message_payload,
                             &Some(message.message_args),
+                            caller_identity,
                             &mut wasm_bridge,
                             &mut pipe_messages,
                         );
@@ -1348,8 +1371,16 @@ fn pipe_to_all_plugins(
     name: &str,
     payload: &Option<String>,
     args: &Option<BTreeMap<String, String>>,
+    caller_identity: Option<(Option<PaneId>, Option<usize>)>, // (pane_id, tab_id) of the caller
     wasm_bridge: &mut WasmBridge,
-    pipe_messages: &mut Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)>,
+    pipe_messages: &mut Vec<
+        (
+            Option<PluginId>,
+            Option<ClientId>,
+            Option<(Option<PaneId>, Option<usize>)>, // caller identity
+            PipeMessage,
+        ),
+    >,
 ) {
     let is_private = false;
     let all_plugin_ids = wasm_bridge.all_plugin_ids();
@@ -1357,6 +1388,7 @@ fn pipe_to_all_plugins(
         pipe_messages.push((
             Some(plugin_id),
             Some(client_id),
+            caller_identity,
             PipeMessage::new(pipe_source.clone(), name, payload, &args, is_private),
         ));
     }
@@ -1364,6 +1396,7 @@ fn pipe_to_all_plugins(
         pipe_messages.push((
             Some(instance_id),
             None,
+            caller_identity,
             PipeMessage::new(pipe_source.clone(), name, payload, &args, is_private),
         ));
     }
@@ -1379,10 +1412,18 @@ fn pipe_to_specific_plugins(
     pane_id_to_replace: &Option<PaneId>,
     pane_title: &Option<String>,
     cli_client_id: Option<ClientId>,
-    pipe_messages: &mut Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)>,
+    pipe_messages: &mut Vec<
+        (
+            Option<PluginId>,
+            Option<ClientId>,
+            Option<(Option<PaneId>, Option<usize>)>, // caller identity
+            PipeMessage,
+        ),
+    >,
     name: &str,
     payload: &Option<String>,
     args: &Option<BTreeMap<String, String>>,
+    caller_identity: Option<(Option<PaneId>, Option<usize>)>, // (pane_id, tab_id) of the caller
     bus: &Bus<PluginInstruction>,
     wasm_bridge: &mut WasmBridge,
     plugin_aliases: &PluginAliases,
@@ -1416,6 +1457,7 @@ fn pipe_to_specific_plugins(
                 pipe_messages.push((
                     Some(plugin_id),
                     client_id,
+                    caller_identity,
                     PipeMessage::new(pipe_source.clone(), name, payload, args, is_private),
                 ));
             }

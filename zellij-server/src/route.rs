@@ -18,9 +18,9 @@ use uuid::Uuid;
 use zellij_utils::{
     channels::SenderWithContext,
     data::{
-        BareKey, ConnectToSession, Direction, Event, InputMode, KeyModifier, ListPanesResponse,
-        ListTabsResponse, NewPanePlacement, PaneListEntry, ResizeStrategy, TabInfo,
-        UnblockCondition,
+        BareKey, ConnectToSession, Direction, Event, GetFocusedPaneInfoResponse, InputMode,
+        KeyModifier, ListPanesResponse, ListTabsResponse, NewPanePlacement, PaneListEntry,
+        ResizeStrategy, TabInfo, UnblockCondition,
     },
     envs,
     errors::{prelude::*, ErrorContext},
@@ -1721,6 +1721,8 @@ pub(crate) fn route_action(
                     log::error!("Was asked to open a new plugin in-place, but cannot identify the pane id... is the ZELLIJ_PANE_ID variable set?");
                 }
                 let pane_id_to_replace = if should_open_in_place { pane_id } else { None };
+                let caller_pane_id = pane_id;
+                let caller_tab_id = caller_pane_id.and_then(|p| query_tab_of_pane(&senders, p));
                 senders
                     .send_to_plugin(PluginInstruction::CliPipe {
                         pipe_id,
@@ -1735,6 +1737,8 @@ pub(crate) fn route_action(
                         pane_title,
                         skip_cache,
                         cli_client_id: cli_client_id.unwrap_or(client_id),
+                        caller_pane_id,
+                        caller_tab_id,
                     })
                     .with_context(err_context)?;
             } else {
@@ -1765,6 +1769,13 @@ pub(crate) fn route_action(
                         .get_or_insert_with(BTreeMap::new)
                         .insert("_zellij_id".to_owned(), Uuid::new_v4().to_string());
                 }
+                let (caller_pane_id, caller_tab_id) = match pane_id {
+                    Some(caller_pane_id) => (
+                        Some(caller_pane_id),
+                        query_tab_of_pane(&senders, caller_pane_id),
+                    ),
+                    None => query_focused_pane_identity(&senders, client_id),
+                };
                 senders
                     .send_to_plugin(PluginInstruction::KeybindPipe {
                         name,
@@ -1780,6 +1791,8 @@ pub(crate) fn route_action(
                         cli_client_id: client_id,
                         plugin_and_client_id: plugin_id.map(|plugin_id| (plugin_id, client_id)),
                         notification_end: Some(NotificationEnd::new(completion_tx)),
+                        caller_pane_id,
+                        caller_tab_id,
                     })
                     .with_context(err_context)?;
             } else {
@@ -3097,6 +3110,71 @@ fn request_panes_from_screen(
         Err(RecvTimeoutError::Disconnected) => {
             log::error!("ListPanes channel disconnected");
             Ok(None)
+        },
+    }
+}
+
+/// Resolve the stable tab id containing `pane_id` by querying Screen. Returns `None` if the
+/// query failed, timed out or the pane was not found.
+pub(crate) fn query_tab_of_pane(senders: &ThreadSenders, pane_id: PaneId) -> Option<usize> {
+    use crossbeam::channel::{unbounded, RecvTimeoutError};
+    use std::time::Duration;
+
+    let (response_sender, response_receiver) = unbounded();
+    senders
+        .send_to_screen(ScreenInstruction::PaneTabLookup {
+            pane_id,
+            response_channel: response_sender,
+        })
+        .ok()?;
+
+    match response_receiver.recv_timeout(Duration::from_secs(1)) {
+        Ok(tab_id) => tab_id,
+        Err(RecvTimeoutError::Timeout) => {
+            log::error!("PaneTabLookup timed out waiting for Screen response");
+            None
+        },
+        Err(RecvTimeoutError::Disconnected) => {
+            log::error!("PaneTabLookup channel disconnected");
+            None
+        },
+    }
+}
+
+/// Query Screen for the pane and tab focused by `client_id`. Returns `(pane_id, tab_id)`, or
+/// `(None, None)` if the query failed, timed out or the client has no focused pane.
+fn query_focused_pane_identity(
+    senders: &ThreadSenders,
+    client_id: ClientId,
+) -> (Option<PaneId>, Option<usize>) {
+    use crossbeam::channel::{unbounded, RecvTimeoutError};
+    use std::time::Duration;
+
+    let (response_sender, response_receiver) = unbounded();
+    if let Err(e) = senders.send_to_screen(ScreenInstruction::GetFocusedPaneInfo {
+        client_id,
+        response_channel: response_sender,
+    }) {
+        log::error!("Failed to query focused pane info: {:?}", e);
+        return (None, None);
+    }
+
+    match response_receiver.recv_timeout(Duration::from_secs(1)) {
+        Ok(GetFocusedPaneInfoResponse::Ok {
+            tab_index,
+            pane_id,
+        }) => (Some(pane_id.into()), Some(tab_index)),
+        Ok(GetFocusedPaneInfoResponse::Err(err)) => {
+            log::error!("Failed to query focused pane info: {}", err);
+            (None, None)
+        },
+        Err(RecvTimeoutError::Timeout) => {
+            log::error!("GetFocusedPaneInfo timed out waiting for Screen response");
+            (None, None)
+        },
+        Err(RecvTimeoutError::Disconnected) => {
+            log::error!("GetFocusedPaneInfo channel disconnected");
+            (None, None)
         },
     }
 }

@@ -3060,6 +3060,14 @@ pub struct Slot {
 pub struct EventContext {
     pub slot_id: Option<SlotId>,
     pub client_id: Option<ClientId>,
+    /// The pane from which an action originated, if known. For CLI pipe actions this is the
+    /// terminal pane in which the `zellij pipe` command ran (its $ZELLIJ_PANE_ID), for keybind
+    /// pipe actions the pane the invoking client had focused, and for plugin-originated pipes
+    /// the source plugin's pane.
+    pub caller_pane_id: Option<PaneId>,
+    /// The tab containing [`EventContext::caller_pane_id`] (its stable id), if the caller had
+    /// one
+    pub caller_tab_id: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]

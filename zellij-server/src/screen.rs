@@ -444,6 +444,10 @@ pub enum ScreenInstruction {
         tab_id: usize,
         response_channel: crossbeam::channel::Sender<Option<TabInfo>>,
     },
+    PaneTabLookup {
+        pane_id: PaneId,
+        response_channel: crossbeam::channel::Sender<Option<usize>>, // stable tab id if found
+    },
     EditScrollback(ClientId, bool, Option<NotificationEnd>),
     GetPaneScrollback {
         pane_id: PaneId,
@@ -1060,6 +1064,7 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::GetFocusedPaneInfo { .. } => ScreenContext::GetFocusedPaneInfo,
             ScreenInstruction::GetPaneInfo { .. } => ScreenContext::GetPaneInfo,
             ScreenInstruction::GetTabInfo { .. } => ScreenContext::GetTabInfo,
+            ScreenInstruction::PaneTabLookup { .. } => ScreenContext::PaneTabLookup,
             ScreenInstruction::EditScrollback(..) => ScreenContext::EditScrollback,
             ScreenInstruction::GetPaneScrollback { .. } => ScreenContext::GetPaneScrollback,
             ScreenInstruction::ScrollUp(..) => ScreenContext::ScrollUp,
@@ -9889,6 +9894,20 @@ pub(crate) fn screen_thread_main(
             } => {
                 let tab_info = screen.get_tab_info(tab_id);
                 let _ = response_channel.send(tab_info);
+            },
+            ScreenInstruction::PaneTabLookup {
+                pane_id,
+                response_channel,
+            } => {
+                let tab_id = screen
+                    .get_tabs()
+                    .values()
+                    .find(|tab| tab.has_pane_with_pid(&pane_id))
+                    .map(|tab| tab.id);
+                if tab_id.is_none() {
+                    log::warn!("Failed to resolve pane {:?} to a tab", pane_id);
+                }
+                let _ = response_channel.send(tab_id);
             },
             ScreenInstruction::ListClientsToPlugin(plugin_id, client_id) => {
                 let err_context = || format!("Failed to dump layout");

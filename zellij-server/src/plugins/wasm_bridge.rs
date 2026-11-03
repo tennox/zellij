@@ -204,7 +204,7 @@ fn shared_event_context(
         Event::PaneUpdate(..) | Event::CwdChanged(..) | Event::Timer(..) => None,
         _ => client_id,
     };
-    EventContext { slot_id, client_id }
+    EventContext { slot_id, client_id, ..Default::default() }
 }
 
 pub struct WasmBridge {
@@ -1279,7 +1279,14 @@ impl WasmBridge {
     }
     pub fn pipe_messages(
         &mut self,
-        messages: Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)>,
+        messages: Vec<
+            (
+                Option<PluginId>,
+                Option<ClientId>,
+                Option<(Option<PaneId>, Option<usize>)>, // caller identity: (pane_id, tab_id)
+                PipeMessage,
+            ),
+        >,
         shutdown_sender: Sender<()>,
         mut notification_end: Option<NotificationEnd>,
     ) -> Result<()> {
@@ -1306,7 +1313,7 @@ impl WasmBridge {
 
         // Execute each pipe message on its respective plugin's pinned thread
         let plugin_executor = self.plugin_executor.clone();
-        for (message_pid, message_cid, pipe_message) in messages.clone().into_iter() {
+        for (message_pid, message_cid, _caller_identity, pipe_message) in messages.clone().into_iter() {
             for (plugin_id, client_id, running_plugin, _subscriptions) in &plugins_to_update {
                 if Self::message_is_directed_at_plugin(
                     message_pid,
@@ -2818,17 +2825,33 @@ impl WasmBridge {
     }
     fn dispatch_shared_pipes(
         &mut self,
-        messages: Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)>,
+        messages: Vec<
+            (
+                Option<PluginId>,
+                Option<ClientId>,
+                Option<(Option<PaneId>, Option<usize>)>, // caller identity
+                PipeMessage,
+            ),
+        >,
         shutdown_sender: Sender<()>,
         notification_end: &mut Option<NotificationEnd>,
-    ) -> Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)> {
+    ) -> Vec<
+        (
+            Option<PluginId>,
+            Option<ClientId>,
+            Option<(Option<PaneId>, Option<usize>)>, // caller identity
+            PipeMessage,
+        ),
+    > {
         if self.shared_instances.is_empty() {
             return messages;
         }
         let mut batches: BTreeMap<PluginId, Vec<(PipeMessage, EventContext)>> = BTreeMap::new();
         let mut legacy_messages = vec![];
         let all_instance_ids: Vec<PluginId> = self.shared_instances.keys().copied().collect();
-        for (plugin_id, client_id, pipe_message) in messages {
+        for (plugin_id, client_id, caller_identity, pipe_message) in messages {
+            let caller_pane_id = caller_identity.and_then(|(caller_pane_id, _)| caller_pane_id);
+            let caller_tab_id = caller_identity.and_then(|(_, caller_tab_id)| caller_tab_id);
             let targets: Vec<(PluginId, Option<PluginId>)> = match plugin_id {
                 Some(plugin_id) => match self.shared_instance_of(plugin_id) {
                     Some(instance_id) => {
@@ -2840,17 +2863,25 @@ impl WasmBridge {
                         vec![(instance_id, slot_id)]
                     },
                     None => {
-                        legacy_messages.push((Some(plugin_id), client_id, pipe_message));
+                        // legacy targets carry the caller identity, which they currently cannot
+                        // use (the legacy plugin API has no context parameter) - preserving it
+                        // keeps the data available for future use
+                        legacy_messages.push((Some(plugin_id), client_id, caller_identity, pipe_message));
                         continue;
                     },
                 },
                 None => {
-                    legacy_messages.push((None, client_id, pipe_message.clone()));
+                    legacy_messages.push((None, client_id, caller_identity, pipe_message.clone()));
                     all_instance_ids.iter().map(|id| (*id, None)).collect()
                 },
             };
             for (instance_id, slot_id) in targets {
-                let context = EventContext { slot_id, client_id };
+                let context = EventContext {
+                    slot_id,
+                    client_id,
+                    caller_pane_id: caller_pane_id.map(|p| p.into()),
+                    caller_tab_id,
+                };
                 let batch = batches.entry(instance_id).or_default();
                 if batch.iter().any(|(existing, existing_context)| {
                     existing == &pipe_message && existing_context == &context
