@@ -3317,6 +3317,7 @@ mod tests {
     fn test_rename_tab_with_tab_id() {
         let cli_action = CliAction::RenameTab {
             name: "my-tab".to_string(),
+            tab_index: None,
             tab_id: Some(3),
         };
         let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
@@ -3336,6 +3337,7 @@ mod tests {
     fn test_rename_tab_without_tab_id() {
         let cli_action = CliAction::RenameTab {
             name: "my-tab".to_string(),
+            tab_index: None,
             tab_id: None,
         };
         let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);

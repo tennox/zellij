@@ -4399,6 +4399,7 @@ pub fn send_cli_rename_tab() {
     let rename_tab = CliAction::RenameTab {
         name: "new-tab-name".into(),
         tab_id: None,
+            tab_index: None,
     };
     send_cli_action_to_server(&session_metadata, rename_tab, client_id);
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -4445,6 +4446,7 @@ pub fn send_cli_undo_rename_tab() {
     let rename_tab = CliAction::RenameTab {
         name: "new-tab-name".into(),
         tab_id: None,
+            tab_index: None,
     };
     let undo_rename_tab = CliAction::UndoRenameTab { tab_id: None };
     // first rename the tab
@@ -7509,6 +7511,7 @@ pub fn send_cli_rename_tab_with_tab_id() {
     let cli_action = CliAction::RenameTab {
         name: "targeted-tab".to_string(),
         tab_id: Some(1),
+            tab_index: None,
     };
     send_cli_action_to_server(&session_metadata, cli_action, client_id);
     std::thread::sleep(std::time::Duration::from_millis(100));
