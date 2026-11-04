@@ -399,6 +399,7 @@ pub enum ScreenContext {
     GetPaneInfo,
     GetTabInfo,
     PaneTabLookup,
+    SetPaneSplitSize,
     ListClientsMetadata,
     ListPanes,
     ListTabs,

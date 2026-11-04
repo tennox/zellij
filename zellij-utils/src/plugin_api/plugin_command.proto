@@ -227,6 +227,7 @@ enum CommandName {
   HideSlot = 234;
   ShowSlot = 235;
   CloseSlot = 236;
+  SetSplitSize = 237;
 }
 
 message PluginCommand {
@@ -395,7 +396,17 @@ message PluginCommand {
     uint32 hide_slot_payload = 177;
     ShowSlotPayload show_slot_payload = 178;
     uint32 close_slot_payload = 179;
+    SetSplitSizePayload set_split_size_payload = 180;
   }
+}
+
+message SetSplitSizePayload {
+  PaneId pane_id = 1;
+  uint32 split_size = 2;
+}
+
+message SetSplitSizeResponse {
+  optional string error = 1; // absent => success
 }
 
 message SetSelectableSlotPayload {

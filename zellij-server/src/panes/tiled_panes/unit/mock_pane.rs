@@ -100,6 +100,9 @@ pub struct MockPane {
     pid: PaneId,
     geom: PaneGeom,
     geom_override: Option<PaneGeom>,
+    content_offset: Offset,
+    borderless: bool,
+    selectable: bool,
 }
 
 impl MockPane {
@@ -108,6 +111,9 @@ impl MockPane {
             pid: spec.id,
             geom: spec.geom(),
             geom_override: spec.geom_override,
+            content_offset: Offset::default(),
+            borderless: false,
+            selectable: false,
         }
     }
 }
@@ -172,31 +178,37 @@ pub fn run_layout(specs: &[PaneSpec], direction: SplitDirection, space: usize) -
 
 impl Pane for MockPane {
     fn x(&self) -> usize {
-        unimplemented!()
+        self.geom.x
     }
     fn y(&self) -> usize {
-        unimplemented!()
+        self.geom.y
     }
     fn rows(&self) -> usize {
-        unimplemented!()
+        self.geom.rows.as_usize()
     }
     fn cols(&self) -> usize {
-        unimplemented!()
+        self.geom.cols.as_usize()
     }
     fn get_content_x(&self) -> usize {
-        unimplemented!()
+        self.geom.x + self.content_offset.left
     }
     fn get_content_y(&self) -> usize {
-        unimplemented!()
+        self.geom.y + self.content_offset.top
     }
     fn get_content_columns(&self) -> usize {
-        unimplemented!()
+        self.geom
+            .cols
+            .as_usize()
+            .saturating_sub(self.content_offset.left + self.content_offset.right)
     }
     fn get_content_rows(&self) -> usize {
-        unimplemented!()
+        self.geom
+            .rows
+            .as_usize()
+            .saturating_sub(self.content_offset.top + self.content_offset.bottom)
     }
     fn reset_size_and_position_override(&mut self) {
-        unimplemented!()
+        self.geom_override = None;
     }
     fn set_geom(&mut self, position_and_size: PaneGeom) {
         self.geom = position_and_size;
@@ -223,20 +235,14 @@ impl Pane for MockPane {
         self.geom_override
     }
     fn should_render(&self) -> bool {
-        unimplemented!()
+        true
     }
-    fn set_should_render(&mut self, _should_render: bool) {
-        unimplemented!()
-    }
-    fn set_should_render_boundaries(&mut self, _should_render: bool) {
-        unimplemented!()
-    }
+    fn set_should_render(&mut self, _should_render: bool) {}
+    fn set_should_render_boundaries(&mut self, _should_render: bool) {}
     fn selectable(&self) -> bool {
-        unimplemented!()
+        self.selectable
     }
-    fn set_selectable(&mut self, _selectable: bool) {
-        unimplemented!()
-    }
+    fn set_selectable(&mut self, _selectable: bool) {}
     fn render(
         &mut self,
         _client_id: Option<ClientId>,
@@ -311,19 +317,15 @@ impl Pane for MockPane {
         unimplemented!()
     }
     fn is_scrolled(&self) -> bool {
-        unimplemented!()
+        false
     }
     fn active_at(&self) -> Instant {
-        unimplemented!()
+        Instant::now()
     }
-    fn set_active_at(&mut self, _instant: Instant) {
-        unimplemented!()
-    }
-    fn set_frame(&mut self, _frame: bool) {
-        unimplemented!()
-    }
-    fn set_content_offset(&mut self, _offset: Offset) {
-        unimplemented!()
+    fn set_active_at(&mut self, _instant: Instant) {}
+    fn set_frame(&mut self, _frame: bool) {}
+    fn set_content_offset(&mut self, offset: Offset) {
+        self.content_offset = offset;
     }
     fn store_pane_name(&mut self) {
         unimplemented!()
@@ -335,7 +337,7 @@ impl Pane for MockPane {
         unimplemented!()
     }
     fn borderless(&self) -> bool {
-        unimplemented!()
+        self.borderless
     }
     fn set_exclude_from_sync(&mut self, _exclude_from_sync: bool) {
         unimplemented!()

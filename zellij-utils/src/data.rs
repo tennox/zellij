@@ -3966,6 +3966,7 @@ pub enum PluginCommand {
     OpenCommandPaneBackground(CommandToRun, Context),
     RerunCommandPane(u32), // u32  - terminal pane id
     ResizePaneIdWithDirection(ResizeStrategy, PaneId),
+    SetSplitSize(PaneId, usize), // pin the split size of the given pane (columns or rows, depending on its split axis)
     EditScrollbackForPaneWithId(PaneId),
     GetPaneScrollback {
         pane_id: PaneId,

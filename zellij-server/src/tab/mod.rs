@@ -8084,6 +8084,26 @@ impl Tab {
     pub fn resize_by_pane_id(&mut self, pane_id: PaneId, strategy: ResizeStrategy) {
         self.resize_pane_with_id(strategy, pane_id).non_fatal();
     }
+    /// Pin the split size (columns, or rows depending on the pane's split axis) of the
+    /// given tiled pane - see [`TiledPanes::set_pane_split_size`]. Fails for floating,
+    /// suppressed and stacked panes.
+    pub fn set_split_size_by_pane_id(&mut self, pane_id: PaneId, split_size: usize) -> Result<()> {
+        let err_context = || format!("failed to set split size of pane {:?}", pane_id);
+        if self.floating_panes.panes_contain(&pane_id) {
+            return Err(anyhow!("{:?} is a floating pane", pane_id)).with_context(err_context);
+        }
+        if self
+            .suppressed_panes
+            .values()
+            .any(|(_state, s_p)| s_p.pid() == pane_id)
+        {
+            return Err(anyhow!("{:?} is a suppressed pane", pane_id)).with_context(err_context);
+        }
+        if !self.tiled_panes.panes_contain(&pane_id) {
+            return Err(anyhow!("{:?} is not a pane in this tab", pane_id)).with_context(err_context);
+        }
+        self.tiled_panes.set_pane_split_size(pane_id, split_size)
+    }
     pub fn move_pane_by_pane_id(&mut self, pane_id: PaneId, direction: Option<Direction>) {
         if !self.has_selectable_panes() {
             return;

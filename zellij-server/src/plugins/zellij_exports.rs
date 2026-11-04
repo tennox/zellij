@@ -109,7 +109,7 @@ use zellij_utils::{
             ProtobufOpenTerminalNearPluginResponse,
             ProtobufOpenTerminalPaneInPlaceOfPaneIdResponse, ProtobufOpenTerminalResponse,
             ProtobufParseLayoutResponse, ProtobufPluginCommand, ProtobufRenameLayoutResponse,
-            ProtobufSaveLayoutResponse, ProtobufSaveSessionResponse,
+            ProtobufSaveLayoutResponse, ProtobufSaveSessionResponse, ProtobufSetSplitSizeResponse,
             ProtobufShowFloatingPanesResponse, ProtobufSlotCommandResponse,
         },
         plugin_ids::{ProtobufPluginIds, ProtobufZellijVersion},
@@ -686,6 +686,9 @@ fn host_run_plugin_command(mut caller: Caller<'_, PluginEnv>) {
                     },
                     PluginCommand::ResizePaneIdWithDirection(resize, pane_id) => {
                         resize_pane_with_id(env, resize, pane_id.into())
+                    },
+                    PluginCommand::SetSplitSize(pane_id, split_size) => {
+                        set_split_size(env, pane_id.into(), split_size)
                     },
                     PluginCommand::EditScrollbackForPaneWithId(pane_id) => {
                         edit_scrollback_for_pane_with_id(env, pane_id.into())
@@ -4427,6 +4430,39 @@ fn resize_pane_with_id(env: &PluginEnv, resize: ResizeStrategy, pane_id: PaneId)
         .send_to_screen(ScreenInstruction::ResizePaneWithId(resize, pane_id));
 }
 
+fn set_split_size(env: &PluginEnv, pane_id: PaneId, split_size: usize) {
+    use crossbeam::channel::{unbounded, RecvTimeoutError};
+    use std::time::Duration;
+
+    let (response_sender, response_receiver) = unbounded();
+    let err_context = || "failed to write set_split_size response";
+    if let Err(e) = env
+        .senders
+        .send_to_screen(ScreenInstruction::SetPaneSplitSize {
+            pane_id,
+            split_size,
+            response_channel: response_sender,
+        })
+    {
+        log::error!("Failed to send SetPaneSplitSize to screen: {:?}", e);
+    }
+    let result = match response_receiver.recv_timeout(Duration::from_secs(1)) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => {
+            Err("timed out waiting for the split size to be set".to_owned())
+        },
+        Err(RecvTimeoutError::Disconnected) => {
+            Err("channel to the split size handler disconnected".to_owned())
+        },
+    };
+    let response = ProtobufSetSplitSizeResponse {
+        error: result.err(),
+    };
+    wasi_write_object(env, &response.encode_to_vec())
+        .with_context(err_context)
+        .non_fatal();
+}
+
 fn edit_scrollback_for_pane_with_id(env: &PluginEnv, pane_id: PaneId) {
     let _ = env
         .senders
@@ -5851,6 +5887,7 @@ fn check_command_permission(
         | PluginCommand::HidePaneWithId(..)
         | PluginCommand::RerunCommandPane(..)
         | PluginCommand::ResizePaneIdWithDirection(..)
+        | PluginCommand::SetSplitSize(..)
         | PluginCommand::CloseTabWithIndex(..)
         | PluginCommand::BreakPanesToNewTab(..)
         | PluginCommand::BreakPanesToTabWithIndex(..)

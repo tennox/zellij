@@ -43,9 +43,9 @@ use zellij_utils::plugin_api::plugin_command::{
     ProtobufOpenTerminalInPlaceResponse, ProtobufOpenTerminalNearPluginResponse,
     ProtobufOpenTerminalPaneInPlaceOfPaneIdResponse, ProtobufOpenTerminalResponse,
     ProtobufParseLayoutResponse, ProtobufPluginCommand, ProtobufRenameLayoutResponse,
-    ProtobufSaveLayoutResponse, ProtobufSaveSessionResponse, ProtobufShowFloatingPanesResponse,
-    ProtobufSlotCommandResponse, RenameWebTokenResponse, RevokeAllWebTokensResponse,
-    RevokeTokenResponse,
+    ProtobufSaveLayoutResponse, ProtobufSaveSessionResponse, ProtobufSetSplitSizeResponse,
+    ProtobufShowFloatingPanesResponse, ProtobufSlotCommandResponse, RenameWebTokenResponse,
+    RevokeAllWebTokensResponse, RevokeTokenResponse,
 };
 use zellij_utils::plugin_api::plugin_ids::{ProtobufPluginIds, ProtobufZellijVersion};
 
@@ -1902,6 +1902,28 @@ pub fn resize_pane_with_id(resize_strategy: ResizeStrategy, pane_id: PaneId) {
     let protobuf_plugin_command: ProtobufPluginCommand = plugin_command.try_into().unwrap();
     object_to_stdout(&protobuf_plugin_command.encode_to_vec());
     unsafe { host_run_plugin_command() };
+}
+
+/// Pin the split size of the specified pane to exactly `split_size` (in columns for a pane
+/// split horizontally, in rows for a pane split vertically), the same way a layout would
+/// specify a fixed pane size: the pane keeps its pinned size during subsequent resizes and
+/// relayouts of the tab, and the other panes share the remaining space.
+///
+/// Returns `Ok(())` when the pane's split size was pinned to `split_size`, and
+/// `Err(reason)` otherwise (e.g. the pane does not exist, is a floating/suppressed/stacked
+/// pane, is completely fixed, or there is not enough room for the requested size).
+pub fn set_split_size(pane_id: PaneId, split_size: usize) -> Result<(), String> {
+    let plugin_command = PluginCommand::SetSplitSize(pane_id, split_size);
+    let protobuf_plugin_command: ProtobufPluginCommand = plugin_command.try_into().unwrap();
+    object_to_stdout(&protobuf_plugin_command.encode_to_vec());
+    unsafe { host_run_plugin_command() };
+
+    let response =
+        ProtobufSetSplitSizeResponse::decode(bytes_from_stdin().unwrap().as_slice()).unwrap();
+    match response.error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Changes the focus to the pane with the specified id, unsuppressing it if it was suppressed and switching to its tab and layer (eg. floating/tiled).

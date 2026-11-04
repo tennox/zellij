@@ -124,7 +124,8 @@ pub use super::generated_api::api::{
         SetPaneBorderStylePayload, SetPaneBorderlessPayload, SetPaneColorPayload,
         SetPaneFrameStylePayload as ProtobufSetPaneFrameStylePayload,
         SetPaneRegexHighlightsPayload, SetSelectableSlotPayload,
-        SetSelfMouseSelectionSupportPayload,
+        SetSelfMouseSelectionSupportPayload, SetSplitSizePayload,
+        SetSplitSizeResponse as ProtobufSetSplitSizeResponse,
         SetSoftKeyboardPayload as ProtobufSetSoftKeyboardPayload, SetTimeoutPayload,
         ShowCursorPayload, ShowFloatingPanesPayload as ProtobufShowFloatingPanesPayload,
         ShowFloatingPanesResponse as ProtobufShowFloatingPanesResponse, ShowPaneWithIdPayload,
@@ -1644,6 +1645,18 @@ impl TryFrom<ProtobufPluginCommand> for PluginCommand {
                     }
                 },
                 _ => Err("Mismatched payload for Resize"),
+            },
+            Some(CommandName::SetSplitSize) => match protobuf_plugin_command.payload {
+                Some(Payload::SetSplitSizePayload(set_split_size_payload)) => {
+                    match set_split_size_payload.pane_id {
+                        Some(pane_id) => Ok(PluginCommand::SetSplitSize(
+                            pane_id.try_into()?,
+                            set_split_size_payload.split_size as usize,
+                        )),
+                        _ => Err("Malformed set_split_size payload"),
+                    }
+                },
+                _ => Err("Mismatched payload for SetSplitSize"),
             },
             Some(CommandName::EditScrollbackForPaneWithId) => match protobuf_plugin_command.payload
             {
@@ -3589,6 +3602,17 @@ impl TryFrom<PluginCommand> for ProtobufPluginCommand {
                         ResizePaneIdWithDirectionPayload {
                             resize: Some(resize.try_into()?),
                             pane_id: Some(pane_id.try_into()?),
+                        },
+                    )),
+                })
+            },
+            PluginCommand::SetSplitSize(pane_id, split_size) => {
+                Ok(ProtobufPluginCommand {
+                    name: CommandName::SetSplitSize as i32,
+                    payload: Some(Payload::SetSplitSizePayload(
+                        SetSplitSizePayload {
+                            pane_id: Some(pane_id.try_into()?),
+                            split_size: split_size as u32,
                         },
                     )),
                 })

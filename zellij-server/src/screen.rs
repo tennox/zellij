@@ -448,6 +448,11 @@ pub enum ScreenInstruction {
         pane_id: PaneId,
         response_channel: crossbeam::channel::Sender<Option<usize>>, // stable tab id if found
     },
+    SetPaneSplitSize {
+        pane_id: PaneId,
+        split_size: usize,
+        response_channel: crossbeam::channel::Sender<Result<(), String>>,
+    },
     EditScrollback(ClientId, bool, Option<NotificationEnd>),
     GetPaneScrollback {
         pane_id: PaneId,
@@ -1065,6 +1070,7 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::GetPaneInfo { .. } => ScreenContext::GetPaneInfo,
             ScreenInstruction::GetTabInfo { .. } => ScreenContext::GetTabInfo,
             ScreenInstruction::PaneTabLookup { .. } => ScreenContext::PaneTabLookup,
+            ScreenInstruction::SetPaneSplitSize { .. } => ScreenContext::SetPaneSplitSize,
             ScreenInstruction::EditScrollback(..) => ScreenContext::EditScrollback,
             ScreenInstruction::GetPaneScrollback { .. } => ScreenContext::GetPaneScrollback,
             ScreenInstruction::ScrollUp(..) => ScreenContext::ScrollUp,
@@ -9908,6 +9914,25 @@ pub(crate) fn screen_thread_main(
                     log::warn!("Failed to resolve pane {:?} to a tab", pane_id);
                 }
                 let _ = response_channel.send(tab_id);
+            },
+            ScreenInstruction::SetPaneSplitSize {
+                pane_id,
+                split_size,
+                response_channel,
+            } => {
+                let result = screen
+                    .get_tabs_mut()
+                    .values_mut()
+                    .find(|tab| tab.has_pane_with_pid(&pane_id))
+                    .map(|tab| tab.set_split_size_by_pane_id(pane_id, split_size))
+                    .unwrap_or_else(|| {
+                        Err(anyhow!("Pane with id {:?} not found", pane_id))
+                    });
+                if let Err(e) = result.as_ref() {
+                    log::error!("Failed to set split size of pane {:?}: {:?}", pane_id, e);
+                }
+                let _ = response_channel.send(result.map_err(|e| format!("{:?}", e)));
+                screen.render(None)?;
             },
             ScreenInstruction::ListClientsToPlugin(plugin_id, client_id) => {
                 let err_context = || format!("Failed to dump layout");
