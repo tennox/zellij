@@ -228,6 +228,7 @@ enum CommandName {
   ShowSlot = 235;
   CloseSlot = 236;
   SetSplitSize = 237;
+  OpenCommandPaneInNewTabUnfocused = 238;
 }
 
 message PluginCommand {
@@ -397,6 +398,7 @@ message PluginCommand {
     ShowSlotPayload show_slot_payload = 178;
     uint32 close_slot_payload = 179;
     SetSplitSizePayload set_split_size_payload = 180;
+    OpenCommandPanePayload open_command_pane_in_new_tab_unfocused_payload = 181;
   }
 }
 

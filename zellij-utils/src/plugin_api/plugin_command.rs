@@ -2611,6 +2611,27 @@ impl TryFrom<ProtobufPluginCommand> for PluginCommand {
                 },
                 _ => Err("Mismatched payload for OpenCommandPaneInNewTab"),
             },
+            Some(CommandName::OpenCommandPaneInNewTabUnfocused) => match
+                protobuf_plugin_command.payload
+            {
+                Some(Payload::OpenCommandPaneInNewTabUnfocusedPayload(payload)) => {
+                    match payload.command_to_run {
+                        Some(command_to_run) => {
+                            let context: BTreeMap<String, String> = payload
+                                .context
+                                .into_iter()
+                                .map(|e| (e.name, e.value))
+                                .collect();
+                            Ok(PluginCommand::OpenCommandPaneInNewTabUnfocused(
+                                command_to_run.try_into()?,
+                                context,
+                            ))
+                        },
+                        None => Err("Malformed open_command_pane_in_new_tab_unfocused payload"),
+                    }
+                },
+                _ => Err("Mismatched payload for OpenCommandPaneInNewTabUnfocused"),
+            },
             Some(CommandName::OpenPluginPaneInNewTab) => match protobuf_plugin_command.payload {
                 Some(Payload::OpenPluginPaneInNewTabPayload(payload)) => {
                     let configuration: BTreeMap<String, String> =
@@ -4445,6 +4466,22 @@ impl TryFrom<PluginCommand> for ProtobufPluginCommand {
                 Ok(ProtobufPluginCommand {
                     name: CommandName::OpenCommandPaneInNewTab as i32,
                     payload: Some(Payload::OpenCommandPaneInNewTabPayload(
+                        OpenCommandPanePayload {
+                            command_to_run: Some(command_to_run.try_into()?),
+                            floating_pane_coordinates: None,
+                            context,
+                        },
+                    )),
+                })
+            },
+            PluginCommand::OpenCommandPaneInNewTabUnfocused(command_to_run, context) => {
+                let context: Vec<_> = context
+                    .into_iter()
+                    .map(|(name, value)| ContextItem { name, value })
+                    .collect();
+                Ok(ProtobufPluginCommand {
+                    name: CommandName::OpenCommandPaneInNewTabUnfocused as i32,
+                    payload: Some(Payload::OpenCommandPaneInNewTabUnfocusedPayload(
                         OpenCommandPanePayload {
                             command_to_run: Some(command_to_run.try_into()?),
                             floating_pane_coordinates: None,

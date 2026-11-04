@@ -1035,6 +1035,24 @@ pub fn open_command_pane_in_new_tab(
     (result.tab_id, result.pane_id)
 }
 
+/// Like [`open_command_pane_in_new_tab`], but the new tab is not brought into focus (it opens
+/// unfocused, in the background).
+/// Returns `(tab_id, pane_id)` of the created tab and pane, or `None` if unavailable.
+pub fn open_command_pane_in_new_tab_unfocused(
+    command_to_run: CommandToRun,
+    context: BTreeMap<String, String>,
+) -> (Option<usize>, Option<PaneId>) {
+    let plugin_command = PluginCommand::OpenCommandPaneInNewTabUnfocused(command_to_run, context);
+    let protobuf_plugin_command: ProtobufPluginCommand = plugin_command.try_into().unwrap();
+    object_to_stdout(&protobuf_plugin_command.encode_to_vec());
+    unsafe { host_run_plugin_command() };
+
+    let response =
+        ProtobufOpenPaneInNewTabResponse::decode(bytes_from_stdin().unwrap().as_slice()).unwrap();
+    let result = OpenPaneInNewTabResponse::try_from(response).unwrap();
+    (result.tab_id, result.pane_id)
+}
+
 /// Opens a new tab with a plugin pane loaded from `plugin_url`.
 /// `plugin_url` can be a path (`file:/path/to/plugin.wasm`) or a named alias.
 /// Returns `(tab_id, pane_id)` of the created tab and pane.

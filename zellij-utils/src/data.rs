@@ -3967,6 +3967,7 @@ pub enum PluginCommand {
     RerunCommandPane(u32), // u32  - terminal pane id
     ResizePaneIdWithDirection(ResizeStrategy, PaneId),
     SetSplitSize(PaneId, usize), // pin the split size of the given pane (columns or rows, depending on its split axis)
+    OpenCommandPaneInNewTabUnfocused(CommandToRun, Context), // like OpenCommandPaneInNewTab, but should not change focus to the new tab
     EditScrollbackForPaneWithId(PaneId),
     GetPaneScrollback {
         pane_id: PaneId,

@@ -13,6 +13,7 @@ struct State {
     disconnected_clients: Vec<ClientId>,
     key_events: Vec<(Option<SlotId>, Option<ClientId>)>,
     self_command_results: Vec<String>,
+    opened_tab_unfocused: Vec<String>,
 }
 
 #[cfg(target_family = "wasm")]
@@ -34,7 +35,7 @@ fn render_line(
         .and_then(|slot| slot.configuration.get("label").cloned())
         .unwrap_or_default();
     format!(
-        "instance:{} loads:{} slot:{} label:{} client:{} rows:{} cols:{} slots:{:?} removed:{:?} clients:{:?} disconnected:{:?} keys:{:?} self_commands:{:?}",
+        "instance:{} loads:{} slot:{} label:{} client:{} rows:{} cols:{} slots:{:?} removed:{:?} clients:{:?} disconnected:{:?} keys:{:?} self_commands:{:?} opened_unfocused:{:?}",
         state.instance_id,
         state.load_count,
         slot_id,
@@ -48,6 +49,7 @@ fn render_line(
         state.disconnected_clients,
         state.key_events,
         state.self_command_results,
+        state.opened_tab_unfocused,
     )
 }
 
@@ -107,6 +109,15 @@ impl ZellijSharedPlugin for State {
                 self.self_command_results.extend(results);
                 self.self_command_results
                     .push(format!("{:?}", set_selectable_slot(u32::MAX, false)));
+                RenderResponse::All
+            },
+            "open_command_pane_in_new_tab_unfocused" => {
+                let (tab_id, pane_id) = open_command_pane_in_new_tab_unfocused(
+                    CommandToRun::new_with_args("sleep", vec!["0"]),
+                    BTreeMap::new(),
+                );
+                self.opened_tab_unfocused
+                    .push(format!("tab_id:{:?} pane_id:{:?}", tab_id, pane_id));
                 RenderResponse::All
             },
             "close_first_slot" => {
