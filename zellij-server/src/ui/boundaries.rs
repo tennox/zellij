@@ -1,4 +1,4 @@
-use zellij_utils::pane_size::{Offset, Viewport};
+use zellij_utils::pane_size::{Offset, PaneGeom, Viewport};
 
 use crate::output::CharacterChunk;
 use crate::panes::terminal_character::{TerminalCharacter, EMPTY_TERMINAL_CHARACTER, RESET_STYLES};
@@ -503,6 +503,12 @@ pub struct Boundaries {
     viewport: Viewport,
     fallback_line_style: LineStyle,
     pub boundary_characters: HashMap<Coordinates, BoundarySymbol>,
+    /// Rects of panes whose own rendering owns their edges (eg. borderless shared plugin
+    /// panes). Boundary characters are not drawn anywhere inside these rects, neither by
+    /// the pane itself nor by its neighbors, so the pane's own rendering is not covered up
+    /// (nor does the host paint over its cells, since those panes do not reserve boundary
+    /// columns/rows for the host).
+    plugin_pane_zones: Vec<PaneGeom>,
 }
 
 #[allow(clippy::if_same_then_else)]
@@ -512,8 +518,24 @@ impl Boundaries {
             viewport,
             fallback_line_style,
             boundary_characters: HashMap::new(),
+            plugin_pane_zones: vec![],
         }
     }
+    /// Panes whose own rendering owns their edges: no boundary characters are drawn inside
+    /// their rect (by them or by their neighbors).
+    pub fn set_plugin_pane_zones(&mut self, zones: Vec<PaneGeom>) {
+        self.plugin_pane_zones = zones;
+    }
+
+    fn coordinate_is_inside_plugin_zone(&self, x: usize, y: usize) -> bool {
+        self.plugin_pane_zones.iter().any(|zone| {
+            x >= zone.x
+                && x < zone.x + zone.cols.as_usize()
+                && y >= zone.y
+                && y < zone.y + zone.rows.as_usize()
+        })
+    }
+
     pub fn add_rect(
         &mut self,
         rect: &dyn Pane,
@@ -538,6 +560,9 @@ impl Boundaries {
             let last_row_coordinates = self.rect_right_boundary_row_end(rect);
             for row in first_row_coordinates..last_row_coordinates {
                 let coordinates = Coordinates::new(boundary_x_coords, row);
+                if self.coordinate_is_inside_plugin_zone(boundary_x_coords, row) {
+                    continue;
+                }
                 let symbol_to_add = if row == first_row_coordinates && row != self.viewport.y {
                     if pane_is_stacked {
                         BoundarySymbol::new(boundary_type::VERTICAL_RIGHT)
@@ -579,6 +604,9 @@ impl Boundaries {
             let last_col_coordinates = self.rect_bottom_boundary_col_end(rect);
             for col in first_col_coordinates..last_col_coordinates {
                 let coordinates = Coordinates::new(col, boundary_y_coords);
+                if self.coordinate_is_inside_plugin_zone(col, boundary_y_coords) {
+                    continue;
+                }
                 let symbol_to_add = if col == first_col_coordinates && col != self.viewport.x {
                     BoundarySymbol::new(boundary_type::TOP_LEFT)
                         .color(color)
@@ -608,6 +636,9 @@ impl Boundaries {
             let last_row_coordinates = self.rect_right_boundary_row_end(rect);
             for row in first_row_coordinates..last_row_coordinates {
                 let coordinates = Coordinates::new(boundary_x_coords, row);
+                if self.coordinate_is_inside_plugin_zone(boundary_x_coords, row) {
+                    continue;
+                }
                 let symbol_to_add = if row == first_row_coordinates && pane_is_stacked {
                     BoundarySymbol::new(boundary_type::VERTICAL_LEFT)
                         .color(color)
@@ -649,6 +680,9 @@ impl Boundaries {
             let last_col_coordinates = self.rect_bottom_boundary_col_end(rect);
             for col in first_col_coordinates..last_col_coordinates {
                 let coordinates = Coordinates::new(col, boundary_y_coords);
+                if self.coordinate_is_inside_plugin_zone(col, boundary_y_coords) {
+                    continue;
+                }
                 let symbol_to_add = if col == first_col_coordinates && col != self.viewport.x {
                     BoundarySymbol::new(boundary_type::BOTTOM_LEFT)
                         .color(color)

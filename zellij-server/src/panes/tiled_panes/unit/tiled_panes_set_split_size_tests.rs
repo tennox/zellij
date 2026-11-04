@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use super::pane_resizer_test_mock::{dim_pct, spec, MockPane};
+use super::pane_resizer_test_mock::{dim_fixed, dim_pct, spec, MockPane};
 use crate::os_input_output::{AsyncReader, ServerOsApi};
 use crate::panes::tiled_panes::TiledPanes;
 use crate::panes::PaneId;
@@ -234,4 +234,168 @@ pub fn set_pane_split_size_fails_for_missing_pane() {
     let (mut tiled_panes, _first, _second) = two_column_panes();
     let result = tiled_panes.set_pane_split_size(PaneId::Terminal(999), 30);
     assert!(result.is_err());
+}
+fn panes_with_borderless_plugin_sidebar() -> (TiledPanes, PaneId, PaneId) {
+    // a borderless plugin pane as a left sidebar + a terminal pane to its right, laid out
+    // like the tree-tabs sidebar sits in a tab
+    let size = Size { cols: 80, rows: 10 };
+    let viewport = Rc::new(RefCell::new(Viewport {
+        x: 0,
+        y: 0,
+        rows: size.rows,
+        cols: size.cols,
+    }));
+    let (mock_plugin_sender, _mock_plugin_receiver) = channels::unbounded();
+    let mut senders = ThreadSenders::default().silently_fail_on_send();
+    senders.replace_to_plugin(channels::SenderWithContext::new(mock_plugin_sender));
+    let client_id = 1;
+    let mut connected_clients_map = HashMap::new();
+    connected_clients_map.insert(client_id, false);
+    let connected_clients = Rc::new(RefCell::new(connected_clients_map));
+    let connected_clients_set = Rc::new(RefCell::new(HashSet::from([client_id])));
+    let mode_info = Rc::new(RefCell::new(HashMap::new()));
+    let mut tiled_panes = TiledPanes::new(
+        Rc::new(RefCell::new(size)),
+        viewport,
+        connected_clients_set,
+        connected_clients,
+        Rc::new(RefCell::new(HashMap::new())),
+        mode_info,
+        Rc::new(RefCell::new(None::<SizeInPixels>)),
+        Rc::new(RefCell::new(false)),
+        Rc::new(RefCell::new(HashMap::new())),
+        Rc::new(RefCell::new(false)),
+        false,
+        PaneFrameStyle::Full,
+        ModeInfo::default().mode,
+        Style::default(),
+        Box::new(FakeInputOutput {}),
+        senders,
+    );
+    let sidebar_geom = PaneGeom {
+        x: 0,
+        y: 0,
+        cols: dim_pct(25.0, 20),
+        rows: dim_pct(100.0, 10),
+        ..Default::default()
+    };
+    let terminal_geom = PaneGeom {
+        x: 20,
+        y: 0,
+        cols: dim_fixed(55),
+        rows: dim_pct(100.0, 10),
+        ..Default::default()
+    };
+    let mut sidebar_pane = Box::new(MockPane::from_spec(spec_with_pid(
+        PaneId::Plugin(1),
+        0,
+        sidebar_geom,
+    )));
+    sidebar_pane.set_borderless(true);
+    tiled_panes
+        .panes
+        .insert(PaneId::Plugin(1), sidebar_pane);
+    tiled_panes.panes.insert(
+        PaneId::Terminal(2),
+        Box::new(MockPane::from_spec(spec_with_pid(
+            PaneId::Terminal(2),
+            20,
+            terminal_geom,
+        ))),
+    );
+    (tiled_panes, PaneId::Plugin(1), PaneId::Terminal(2))
+}
+
+#[test]
+pub fn borderless_plugin_panes_do_not_reserve_boundary_columns() {
+    // the separator edge fix: a borderless plugin pane (like the tree-tabs sidebar) must
+    // receive its full grid: no reserved right column / bottom row for the host boundary
+    let (mut tiled_panes, sidebar, terminal) = panes_with_borderless_plugin_sidebar();
+    tiled_panes.set_pane_frames(PaneFrameStyle::None);
+
+    let sidebar_offset = tiled_panes.panes[&sidebar].get_content_offset();
+    assert_eq!(
+        sidebar_offset.right, 0,
+        "borderless plugin panes own their right edge: {:?}",
+        sidebar_offset
+    );
+    assert_eq!(sidebar_offset.bottom, 0);
+    assert_eq!(sidebar_offset.left, 0);
+    let terminal_offset = tiled_panes.panes[&terminal].get_content_offset();
+    assert_eq!(
+        terminal_offset.right, 1,
+        "regular panes still reserve the boundary column for the host"
+    );
+}
+
+#[test]
+pub fn boundaries_are_not_drawn_inside_borderless_plugin_panes() {
+    use crate::tab::Pane as _;
+    use crate::ui::boundaries::Boundaries;
+    use zellij_utils::data::LineStyle;
+    use zellij_utils::pane_size::Viewport;
+
+    // the plugin pane occupies x 0..20, the terminal pane x 20..80 in an 80x10 viewport
+    let viewport = Viewport {
+        x: 0,
+        y: 0,
+        rows: 10,
+        cols: 80,
+    };
+    let mut boundaries =
+        Boundaries::new(viewport, Style::default().border_style.uniform_style().unwrap_or(LineStyle::Single));
+    let sidebar_geom = PaneGeom {
+        x: 0,
+        y: 0,
+        cols: dim_fixed(20),
+        rows: dim_pct(100.0, 10),
+        ..Default::default()
+    };
+    let terminal_geom = PaneGeom {
+        x: 20,
+        y: 0,
+        cols: dim_fixed(55),
+        rows: dim_pct(100.0, 10),
+        ..Default::default()
+    };
+    boundaries.set_plugin_pane_zones(vec![sidebar_geom]);
+    let sidebar_pane = MockPane::from_spec(spec_with_pid(PaneId::Plugin(1), 0, sidebar_geom));
+    let terminal_pane =
+        MockPane::from_spec(spec_with_pid(PaneId::Terminal(2), 20, terminal_geom));
+    boundaries.add_rect(&sidebar_pane, None, Default::default(), false, false, false);
+    boundaries.add_rect(&terminal_pane, None, Default::default(), false, false, false);
+    let chunks = boundaries.render(None).expect("failed to render boundaries");
+    // no boundary character may exist inside the plugin pane's rect (eg. at its last
+    // column x == 19, where the host previously drew a dim separator over the plugin's
+    // own rendering, or where the terminal's left boundary used to land)
+    for chunk in &chunks {
+        let spans_column_19 = chunk.x <= 19 && 19 < chunk.x + chunk.terminal_characters.len();
+        assert!(
+            !spans_column_19,
+            "boundary character drawn inside the plugin pane zone: chunk at x={} y={} len={}",
+            chunk.x,
+            chunk.y,
+            chunk.terminal_characters.len()
+        );
+    }
+    // the terminal's own right boundary is unaffected (outside the zone)
+    assert!(
+        chunks.iter().any(|chunk| chunk.x == 74),
+        "the terminal's (non-edge) right boundary should still be drawn, chunks: {:?}",
+        chunks
+    );
+}
+
+fn spec_with_pid(pid: PaneId, x: usize, geom: PaneGeom) -> super::pane_resizer_test_mock::PaneSpec {
+    let _ = x;
+    super::pane_resizer_test_mock::PaneSpec {
+        id: pid,
+        x: geom.x,
+        y: geom.y,
+        cols: geom.cols,
+        rows: geom.rows,
+        stacked: None,
+        logical_position: None,
+        geom_override: None,
+    }
 }

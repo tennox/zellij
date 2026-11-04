@@ -327,6 +327,9 @@ impl Pane for MockPane {
     fn set_content_offset(&mut self, offset: Offset) {
         self.content_offset = offset;
     }
+    fn get_content_offset(&self) -> Offset {
+        self.content_offset
+    }
     fn store_pane_name(&mut self) {
         unimplemented!()
     }
@@ -334,7 +337,7 @@ impl Pane for MockPane {
         unimplemented!()
     }
     fn set_borderless(&mut self, _borderless: bool) {
-        unimplemented!()
+        self.borderless = _borderless;
     }
     fn borderless(&self) -> bool {
         self.borderless

@@ -52,7 +52,16 @@ use std::{
     time::Instant,
 };
 
-fn pane_content_offset(position_and_size: &PaneGeom, viewport: &Viewport) -> (usize, usize) {
+/// Panes whose own rendering owns their edges: borderless panes whose content is a plugin
+/// grid (eg. shared plugin slots like a sidebar tree). For these we do not reserve their last
+/// column / bottom row as inter-pane boundary space: their grid covers the full pane geometry
+/// and the pane's own rendering owns its edge (the host's boundary renderer also skips their
+/// cells so it never paints over them - see Boundaries::set_plugin_pane_zones).
+fn pane_is_borderless_plugin_pane(pane: &Box<dyn Pane>) -> bool {
+    pane.borderless() && matches!(pane.pid(), PaneId::Plugin(_))
+}
+
+fn pane_content_offset_raw(position_and_size: &PaneGeom, viewport: &Viewport) -> (usize, usize) {
     // (columns_offset, rows_offset)
     // if the pane is not on the bottom or right edge on the screen, we need to reserve one space
     // from its content to leave room for the boundary between it and the next pane (if it doesn't
@@ -69,6 +78,19 @@ fn pane_content_offset(position_and_size: &PaneGeom, viewport: &Viewport) -> (us
         0
     };
     (columns_offset, rows_offset)
+}
+
+fn pane_content_offset(
+    pane_is_borderless_plugin_pane: bool,
+    position_and_size: &PaneGeom,
+    viewport: &Viewport,
+) -> (usize, usize) {
+    let (columns_offset, rows_offset) = pane_content_offset_raw(position_and_size, viewport);
+    if pane_is_borderless_plugin_pane {
+        (0, 0)
+    } else {
+        (columns_offset, rows_offset)
+    }
 }
 
 pub struct TiledPanes {
@@ -679,8 +701,11 @@ impl TiledPanes {
                     });
                 } else {
                     let position_and_size = pane.current_geom();
-                    let (pane_columns_offset, pane_rows_offset) =
-                        pane_content_offset(&position_and_size, pane_viewport);
+                    let (pane_columns_offset, pane_rows_offset) = pane_content_offset(
+                        pane_is_borderless_plugin_pane(pane),
+                        &position_and_size,
+                        pane_viewport,
+                    );
                     let visible_member_title_rows = if draws_full_frames { 1 } else { 0 };
                     pane.set_content_offset(Offset {
                         top: visible_member_title_rows + reserved_rows,
@@ -707,8 +732,11 @@ impl TiledPanes {
                 {
                     position_and_size = *position_and_size_of_stack;
                 };
-                let (pane_columns_offset, pane_rows_offset) =
-                    pane_content_offset(&position_and_size, pane_viewport);
+                let (pane_columns_offset, pane_rows_offset) = pane_content_offset(
+                    pane_is_borderless_plugin_pane(pane),
+                    &position_and_size,
+                    pane_viewport,
+                );
                 let reserve_title_row = if draws_titles {
                     !pane_is_borderless && !single_selectable_tiled_pane && !is_one_liner_in_stack
                 } else {
@@ -1213,6 +1241,16 @@ impl TiledPanes {
             .filter(|(_, p)| p.selectable() && !p.borderless())
             .count();
         let omit_pane_title = self.pane_frame_style.draws_titles() && content_pane_count == 1;
+        // borderless plugin panes (eg. shared plugin slots) render their own edges - the
+        // host must not paint boundary characters anywhere inside their rect
+        let plugin_pane_zones: Vec<zellij_utils::pane_size::PaneGeom> = self
+            .panes
+            .iter()
+            .filter(|(pane_id, pane)| {
+                pane_is_borderless_plugin_pane(pane) && !self.panes_to_hide.contains(pane_id)
+            })
+            .map(|(_, pane)| pane.current_geom())
+            .collect();
         for (kind, pane) in self.panes.iter_mut() {
             match kind {
                 PaneId::Terminal(_) => {
@@ -1350,6 +1388,7 @@ impl TiledPanes {
                                 .or_insert_with(|| {
                                     Boundaries::new(*self.viewport.borrow(), fallback_line_style)
                                 });
+                        boundaries.set_plugin_pane_zones(plugin_pane_zones.clone());
                         pane_contents_and_ui.render_pane_boundaries(
                             *client_id,
                             client_mode,
@@ -1365,6 +1404,7 @@ impl TiledPanes {
                                 .or_insert_with(|| {
                                     Boundaries::new(*self.viewport.borrow(), fallback_line_style)
                                 });
+                        boundaries.set_plugin_pane_zones(plugin_pane_zones.clone());
                         pane_contents_and_ui.render_pane_boundaries(
                             *client_id,
                             client_mode,
