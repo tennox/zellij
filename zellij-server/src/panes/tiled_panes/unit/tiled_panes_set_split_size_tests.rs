@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use super::pane_resizer_test_mock::{dim_fixed, dim_pct, spec, MockPane};
-use crate::os_input_output::{AsyncReader, ServerOsApi};
+use crate::os_input_output::{AsyncReader, PaneEnv, ServerOsApi};
 use crate::panes::tiled_panes::TiledPanes;
 use crate::panes::PaneId;
 use crate::tab::Pane;
@@ -42,6 +42,7 @@ impl ServerOsApi for FakeInputOutput {
         _file_to_open: TerminalAction,
         _quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
         _default_editor: Option<PathBuf>,
+        _pane_env: &PaneEnv,
     ) -> Result<(u32, Box<dyn AsyncReader>, Option<u32>)> {
         unimplemented!()
     }
@@ -94,6 +95,7 @@ impl ServerOsApi for FakeInputOutput {
         _terminal_id: u32,
         _run_command: RunCommand,
         _quit_cb: Box<dyn Fn(PaneId, Option<i32>, RunCommand) + Send>,
+        _pane_env: &PaneEnv,
     ) -> Result<(Box<dyn AsyncReader>, Option<u32>)> {
         unimplemented!()
     }
@@ -362,8 +364,8 @@ pub fn boundaries_are_not_drawn_inside_borderless_plugin_panes() {
     let sidebar_pane = MockPane::from_spec(spec_with_pid(PaneId::Plugin(1), 0, sidebar_geom));
     let terminal_pane =
         MockPane::from_spec(spec_with_pid(PaneId::Terminal(2), 20, terminal_geom));
-    boundaries.add_rect(&sidebar_pane, None, Default::default(), false, false, false);
-    boundaries.add_rect(&terminal_pane, None, Default::default(), false, false, false);
+    boundaries.add_rect(&sidebar_pane, None, Default::default(), false, false, false, false);
+    boundaries.add_rect(&terminal_pane, None, Default::default(), false, false, false, false);
     let chunks = boundaries.render(None).expect("failed to render boundaries");
     // no boundary character may exist inside the plugin pane's rect (eg. at its last
     // column x == 19, where the host previously drew a dim separator over the plugin's

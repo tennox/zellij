@@ -14,6 +14,7 @@ struct State {
     key_events: Vec<(Option<SlotId>, Option<ClientId>)>,
     self_command_results: Vec<String>,
     opened_tab_unfocused: Vec<String>,
+    permission_result: Option<String>,
 }
 
 #[cfg(target_family = "wasm")]
@@ -35,8 +36,7 @@ fn render_line(
         .and_then(|slot| slot.configuration.get("label").cloned())
         .unwrap_or_default();
     format!(
-        "instance:{} loads:{} slot:{} label:{} client:{} rows:{} cols:{} slots:{:?} removed:{:?} clients:{:?} disconnected:{:?} keys:{:?} self_commands:{:?} opened_unfocused:{:?}",
-        state.instance_id,
+        "instance:{} loads:{} slot:{} label:{} client:{} rows:{} cols:{} slots:{:?} removed:{:?} clients:{:?} disconnected:{:?} keys:{:?} self_commands:{:?} opened_unfocused:{:?} permissions:{}",        state.instance_id,
         state.load_count,
         slot_id,
         label,
@@ -50,6 +50,7 @@ fn render_line(
         state.key_events,
         state.self_command_results,
         state.opened_tab_unfocused,
+        state.permission_result.as_deref().unwrap_or("none"),
     )
 }
 
@@ -60,6 +61,15 @@ impl ZellijSharedPlugin for State {
         self.configuration = configuration;
         self.instance_id = get_plugin_ids().plugin_id;
         subscribe(&[EventType::Key]);
+        if self
+            .configuration
+            .get("settings_entries")
+            .map(|v| v == "true")
+            == Some(true)
+        {
+            subscribe(&[EventType::PermissionRequestResult]);
+            request_permission(&[PermissionType::ChangeApplicationState]);
+        }
     }
     fn slot_added(&mut self, slot: Slot) {
         if slot.kind == SlotKind::Pane {
@@ -86,6 +96,10 @@ impl ZellijSharedPlugin for State {
                     Some(client_id) => RenderResponse::Client(client_id),
                     None => RenderResponse::All,
                 }
+            },
+            Event::PermissionRequestResult(status) => {
+                self.permission_result = Some(format!("{:?}", status));
+                RenderResponse::All
             },
             _ => RenderResponse::Nothing,
         }
@@ -120,6 +134,25 @@ impl ZellijSharedPlugin for State {
                     .push(format!("tab_id:{:?} pane_id:{:?}", tab_id, pane_id));
                 RenderResponse::All
             },
+            "collapse_slots" => {
+                let results: Vec<String> = self
+                    .slots
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|slot_id| format!("{:?}", set_collapsed_slot(slot_id, true)))
+                    .collect();
+                self.self_command_results.extend(results);
+                self.self_command_results
+                    .push(format!("{:?}", set_collapsed_slot(u32::MAX, true)));
+                RenderResponse::All
+            },
+            "register_settings_entry" => {
+                register_settings_entry("Shared settings");
+                RenderResponse::Nothing
+            },
+            "panic" => panic!("the shared fixture was asked to panic"),
             "close_first_slot" => {
                 if let Some(slot_id) = self.slots.keys().next().copied() {
                     let result = close_slot(slot_id);
@@ -134,6 +167,14 @@ impl ZellijSharedPlugin for State {
         }
     }
     fn render(&mut self, rows: usize, cols: usize, slot_id: SlotId, client_id: ClientId) {
+        let collapse = self
+            .slots
+            .get(&slot_id)
+            .and_then(|slot| slot.configuration.get("collapse_on_render"))
+            .is_some();
+        if collapse {
+            set_self_collapsed(true);
+        }
         print!("{}", render_line(self, rows, cols, slot_id, client_id));
     }
 }
