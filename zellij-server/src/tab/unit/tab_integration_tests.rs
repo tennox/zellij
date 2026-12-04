@@ -20814,3 +20814,101 @@ fn leaving_a_tab_forgets_the_last_click_so_returning_cannot_double_click() {
     tab.add_multiple_clients(drained).unwrap();
     assert!(!tab.mouse_click_tracker.contains_key(&client_id));
 }
+
+#[test]
+fn a_scrolled_pane_drops_its_oldest_deferred_output_at_the_byte_cap() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let client_id = 1;
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    for i in 0..60 {
+        tab.handle_pty_bytes(1, format!("line {}\n\r", i).into_bytes())
+            .unwrap();
+    }
+    tab.handle_mouse_event(
+        &MouseEvent::new_scroll_up_event(Position::new(5, 10)),
+        client_id,
+    )
+    .unwrap();
+    assert!(tab.get_active_pane(client_id).unwrap().is_scrolled());
+
+    // 12 MiB of output while the user stays scrolled, past the 8 MiB cap.
+    for _ in 0..12 {
+        tab.handle_pty_bytes(1, vec![b'x'; 1024 * 1024]).unwrap();
+    }
+
+    let pending = tab
+        .pending_vte_events
+        .get(&1)
+        .expect("a scrolled pane defers its output");
+    assert!(
+        pending.bytes <= super::MAX_PENDING_VTE_BYTES,
+        "deferred bytes stay within the cap, held {}",
+        pending.bytes
+    );
+    assert!(
+        pending.dropped_bytes > 0,
+        "the cap was reached, so the oldest output was dropped"
+    );
+    assert!(
+        tab.get_active_pane(client_id).unwrap().is_scrolled(),
+        "overflow drops the oldest output, it does not flush: flushing clears the \
+         scroll and processes everything at once, which is the storm the cap is for"
+    );
+
+    tab.handle_pty_bytes(1, b"newest".to_vec()).unwrap();
+    let pending = tab.pending_vte_events.get(&1).unwrap();
+    assert_eq!(
+        pending.events.back().map(|event| event.as_slice()),
+        Some(b"newest".as_slice()),
+        "the newest output is what survives an overflow"
+    );
+}
+
+#[test]
+fn a_scrolled_pane_flushes_what_it_deferred_once_it_scrolls_back() {
+    let size = Size {
+        cols: 121,
+        rows: 20,
+    };
+    let client_id = 1;
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    for i in 0..60 {
+        tab.handle_pty_bytes(1, format!("line {}\n\r", i).into_bytes())
+            .unwrap();
+    }
+    tab.handle_mouse_event(
+        &MouseEvent::new_scroll_up_event(Position::new(5, 10)),
+        client_id,
+    )
+    .unwrap();
+    assert!(tab.get_active_pane(client_id).unwrap().is_scrolled());
+
+    tab.handle_pty_bytes(1, b"deferred\n\r".to_vec()).unwrap();
+    assert_eq!(
+        tab.pending_vte_events.get(&1).map(|pending| pending.len()),
+        Some(1),
+        "output arriving while scrolled is deferred"
+    );
+
+    for _ in 0..10 {
+        tab.handle_mouse_event(
+            &MouseEvent::new_scroll_down_event(Position::new(5, 10)),
+            client_id,
+        )
+        .unwrap();
+        if !tab.get_active_pane(client_id).unwrap().is_scrolled() {
+            break;
+        }
+    }
+    assert!(!tab.get_active_pane(client_id).unwrap().is_scrolled());
+    assert!(
+        tab.pending_vte_events
+            .get(&1)
+            .map(|pending| pending.events.is_empty())
+            .unwrap_or(true),
+        "scrolling back to the bottom drains what was deferred"
+    );
+}

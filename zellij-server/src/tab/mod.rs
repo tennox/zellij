@@ -73,7 +73,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     str,
     sync::Arc,
 };
@@ -164,6 +164,73 @@ pub const MIN_TERMINAL_HEIGHT: usize = 5;
 pub const MIN_TERMINAL_WIDTH: usize = 5;
 
 const MAX_PENDING_VTE_EVENTS: usize = 7000;
+/// How many bytes of deferred PTY output one scrolled pane may hold.
+///
+/// `MAX_PENDING_VTE_EVENTS` bounds the *count* of deferred events, and a single
+/// event is one PTY read - up to tens of kilobytes. A pane that stays scrolled
+/// for a long time (the deferral is only drained when the pane scrolls back to
+/// the bottom, or when the event count cap trips) could therefore hold hundreds
+/// of megabytes. This is the byte bound; the oldest deferred output is dropped
+/// when it is reached.
+const MAX_PENDING_VTE_BYTES: usize = 8 * 1024 * 1024;
+
+/// The PTY output a scrolled pane has deferred (see `Tab::handle_pty_bytes`).
+///
+/// Bounded by bytes as well as by count, and the accounting lives in `push` and
+/// `drain_all` so that it cannot drift from the queue they own.
+#[derive(Debug, Default)]
+struct PendingVteEvents {
+    events: VecDeque<VteBytes>,
+    bytes: usize,
+    /// Bytes dropped over this pane's lifetime, for the log line.
+    dropped_bytes: u64,
+    /// Whether the current overflow episode has already been logged.
+    logged_overflow: bool,
+}
+
+impl PendingVteEvents {
+    fn len(&self) -> usize {
+        self.events.len()
+    }
+    /// Queue one PTY read. Once the byte cap is reached the *oldest* queued output
+    /// is dropped - never flushed: flushing means clearing the scroll and
+    /// processing everything at once, which is the storm this bound exists to
+    /// avoid. The newest event is always kept, so one oversized read cannot empty
+    /// the queue.
+    fn push(&mut self, pane_id: u32, bytes: VteBytes) {
+        self.bytes += bytes.len();
+        self.events.push_back(bytes);
+        let mut dropped_now = 0usize;
+        while self.bytes > MAX_PENDING_VTE_BYTES && self.events.len() > 1 {
+            if let Some(dropped) = self.events.pop_front() {
+                self.bytes -= dropped.len();
+                dropped_now += dropped.len();
+            }
+        }
+        if dropped_now > 0 {
+            self.dropped_bytes += dropped_now as u64;
+            if !self.logged_overflow {
+                self.logged_overflow = true;
+                log::warn!(
+                    "pane {} is scrolled and has more than {}MiB of output deferred; \
+                     dropped the oldest {}B ({}B dropped for this pane so far, {} event(s) / {}B kept)",
+                    pane_id,
+                    MAX_PENDING_VTE_BYTES / (1024 * 1024),
+                    dropped_now,
+                    self.dropped_bytes,
+                    self.events.len(),
+                    self.bytes,
+                );
+            }
+        }
+    }
+    /// Take everything queued, for processing.
+    fn drain_all(&mut self) -> VecDeque<VteBytes> {
+        self.bytes = 0;
+        self.logged_overflow = false;
+        std::mem::take(&mut self.events)
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaneNotCreatedReason {
     NoRoom,
@@ -466,7 +533,7 @@ pub(crate) struct Tab {
     pane_frame_style: PaneFrameStyle,
     hidden_bars: HiddenBars,
     auto_layout: bool,
-    pending_vte_events: HashMap<u32, Vec<VteBytes>>,
+    pending_vte_events: HashMap<u32, PendingVteEvents>,
     pub selecting_with_mouse_in_pane: Option<PaneId>, // this is only pub for the tests
     pane_being_resized_with_mouse: Option<PaneResizeState>,
     // the client whose press started the selection, resize or move held above
@@ -5223,14 +5290,19 @@ impl Tab {
         {
             // If the pane is scrolled buffer the vte events
             if terminal_output.is_scrolled() {
-                self.pending_vte_events.entry(pid).or_default().push(bytes);
-                if let Some(evs) = self.pending_vte_events.get(&pid) {
+                self.pending_vte_events
+                    .entry(pid)
+                    .or_default()
+                    .push(pid, bytes);
+                let pending_events_are_over_the_cap = self
+                    .pending_vte_events
+                    .get(&pid)
+                    .map_or(false, |evs| evs.len() >= MAX_PENDING_VTE_EVENTS);
+                if pending_events_are_over_the_cap {
                     // Reset scroll - and process all pending events for this pane
-                    if evs.len() >= MAX_PENDING_VTE_EVENTS {
-                        terminal_output.clear_scroll();
-                        self.process_pending_vte_events(pid)
-                            .with_context(err_context)?;
-                    }
+                    terminal_output.clear_scroll();
+                    self.process_pending_vte_events(pid)
+                        .with_context(err_context)?;
                 }
                 return Ok(());
             }
@@ -5268,7 +5340,7 @@ impl Tab {
     }
     pub fn process_pending_vte_events(&mut self, pid: u32) -> Result<()> {
         if let Some(pending_vte_events) = self.pending_vte_events.get_mut(&pid) {
-            let vte_events: Vec<VteBytes> = pending_vte_events.drain(..).collect();
+            let vte_events = pending_vte_events.drain_all();
             for vte_event in vte_events {
                 self.process_pty_bytes(pid, vte_event)
                     .context("failed to process pending vte events")?;
