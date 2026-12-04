@@ -2108,7 +2108,19 @@ fn is_dirty_with_kitty_chunks_and_pending_deletes() {
             ..Default::default()
         },
     );
-    let pending_output = create_test_kitty_output(&pending_parts);
+    // Client 1 has an image on its host that the store no longer has, so a host
+    // delete is owed. Nothing can emit it while client 1 is not in the render set,
+    // so the output must not claim to be dirty because of it: that claim could
+    // never be cleared.
+    let mut pending_output = create_test_kitty_output(&pending_parts);
+    assert!(!pending_output.is_dirty());
+
+    // Register client 1 for this pass and the same state is owed work again.
+    pending_output.add_clients(
+        &create_test_clients(1),
+        Rc::new(RefCell::new(LinkHandler::new())),
+        None,
+    );
     assert!(pending_output.is_dirty());
 }
 

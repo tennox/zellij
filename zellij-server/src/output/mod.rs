@@ -2825,12 +2825,23 @@ impl Output {
     }
     pub fn has_pending_kitty_host_deletes(&self) -> bool {
         let kitty_image_store = self.kitty_image_store.borrow();
-        self.kitty_host_state.borrow().values().any(|host_state| {
-            host_state
-                .transmitted
-                .keys()
-                .any(|(internal_id, _)| kitty_image_store.get(*internal_id).is_none())
-        })
+        self.kitty_host_state
+            .borrow()
+            .iter()
+            .any(|(client_id, host_state)| {
+                // Only a client whose output is serialized in this pass can emit its
+                // host deletes: `serialize` and `serialize_with_size` walk
+                // `client_character_chunks` and build the kitty input from it. For any
+                // other client the condition has no way to clear itself, so it keeps
+                // `is_dirty` true on every render pass - a render loop that renders
+                // nothing, with no one able to say why. Claiming dirty for work this
+                // pass cannot do is the whole defect.
+                self.client_character_chunks.contains_key(client_id)
+                    && host_state
+                        .transmitted
+                        .keys()
+                        .any(|(internal_id, _)| kitty_image_store.get(*internal_id).is_none())
+            })
     }
     pub fn has_rendered_assets(&self) -> bool {
         // pre_vte and post_vte are not considered rendered assets as they should not be visible
