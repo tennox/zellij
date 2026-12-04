@@ -10,6 +10,9 @@ use uuid::Uuid;
 pub const ZELLIJ_CONFIG_FILE_ENV: &str = "ZELLIJ_CONFIG_FILE";
 pub const ZELLIJ_CONFIG_DIR_ENV: &str = "ZELLIJ_CONFIG_DIR";
 pub const ZELLIJ_LAYOUT_DIR_ENV: &str = "ZELLIJ_LAYOUT_DIR";
+/// Set to `0` to silence the screen thread's "render loop did not settle"
+/// diagnostic (see `Screen::observe_render_dirtiness`).
+pub const DIRT_STREAK_LOG_ENV_VAR: &str = "ZELLIJ_DIRTY_STREAK_LOG";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_SCROLL_BUFFER_SIZE: usize = 10_000;
 pub static SCROLL_BUFFER_SIZE: OnceLock<usize> = OnceLock::new();

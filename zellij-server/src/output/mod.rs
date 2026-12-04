@@ -1957,6 +1957,79 @@ fn append_sideband_instruction(sideband: &mut Vec<u8>, instruction: &str) {
     sideband.extend_from_slice(instruction.as_bytes());
 }
 
+/// Which of the conditions `Output::is_dirty` ORs together currently hold.
+///
+/// Split out from `is_dirty` so that a diagnostic can name the condition that is
+/// holding without restating the predicates: a clause added to one is added to
+/// both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirtyClauses {
+    pub pre_vte_instructions: bool,
+    pub post_vte_instructions: bool,
+    pub client_character_chunks: bool,
+    pub sixel_chunks: bool,
+    pub client_kitty_chunks: bool,
+    pub kitty_host_deletes: bool,
+}
+
+impl DirtyClauses {
+    pub fn any(&self) -> bool {
+        self.pre_vte_instructions
+            || self.post_vte_instructions
+            || self.client_character_chunks
+            || self.sixel_chunks
+            || self.client_kitty_chunks
+            || self.kitty_host_deletes
+    }
+    /// The names of the clauses that hold, in the order `is_dirty` checks them.
+    pub fn names(&self) -> Vec<&'static str> {
+        [
+            ("pre_vte_instructions", self.pre_vte_instructions),
+            ("post_vte_instructions", self.post_vte_instructions),
+            ("client_character_chunks", self.client_character_chunks),
+            ("sixel_chunks", self.sixel_chunks),
+            ("client_kitty_chunks", self.client_kitty_chunks),
+            ("kitty_host_deletes", self.kitty_host_deletes),
+        ]
+        .iter()
+        .filter(|(_name, holds)| *holds)
+        .map(|(name, _holds)| *name)
+        .collect()
+    }
+}
+
+/// How much one of `Output`'s per-client maps holds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DirtyMapSize {
+    pub clients: usize,
+    pub entries: usize,
+    /// Exact for the instruction maps (the sum of the instruction lengths),
+    /// `entries * size_of` for the chunk maps - this never walks the chunks.
+    pub bytes: usize,
+}
+
+impl DirtyMapSize {
+    fn account(&mut self, entries: usize, bytes: usize) {
+        self.clients += 1;
+        self.entries += entries;
+        self.bytes += bytes;
+    }
+}
+
+/// What `Output::is_dirty` was looking at when it said yes: which clauses hold,
+/// how big each per-client map is, and which clients have entries.
+#[derive(Debug, Clone, Default)]
+pub struct DirtyBreakdown {
+    pub clauses: DirtyClauses,
+    pub pre_vte_instructions: DirtyMapSize,
+    pub post_vte_instructions: DirtyMapSize,
+    pub client_character_chunks: DirtyMapSize,
+    pub sixel_chunks: DirtyMapSize,
+    pub client_kitty_chunks: DirtyMapSize,
+    /// Every client with an entry in any of the maps, in id order.
+    pub clients: BTreeSet<ClientId>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Output {
     pre_vte_instructions: HashMap<ClientId, Vec<String>>,
@@ -2729,15 +2802,26 @@ impl Output {
         Ok(serialized_render_instructions)
     }
     pub fn is_dirty(&self) -> bool {
-        !self.pre_vte_instructions.is_empty()
-            || !self.post_vte_instructions.is_empty()
-            || self.client_character_chunks.values().any(|c| !c.is_empty())
-            || self.sixel_chunks.values().any(|c| !c.is_empty())
-            || self
+        self.dirty_clauses().any()
+    }
+    /// `is_dirty`, clause by clause - for the "render loop did not settle"
+    /// diagnostic in the screen thread, which needs to say *which* condition is
+    /// holding.
+    pub fn dirty_clauses(&self) -> DirtyClauses {
+        DirtyClauses {
+            pre_vte_instructions: !self.pre_vte_instructions.is_empty(),
+            post_vte_instructions: !self.post_vte_instructions.is_empty(),
+            client_character_chunks: self
+                .client_character_chunks
+                .values()
+                .any(|c| !c.is_empty()),
+            sixel_chunks: self.sixel_chunks.values().any(|c| !c.is_empty()),
+            client_kitty_chunks: self
                 .client_kitty_chunks
                 .values()
-                .any(|chunks_by_pane| chunks_by_pane.values().any(|c| !c.is_empty()))
-            || self.has_pending_kitty_host_deletes()
+                .any(|chunks_by_pane| chunks_by_pane.values().any(|c| !c.is_empty())),
+            kitty_host_deletes: self.has_pending_kitty_host_deletes(),
+        }
     }
     pub fn has_pending_kitty_host_deletes(&self) -> bool {
         let kitty_image_store = self.kitty_image_store.borrow();
@@ -2756,6 +2840,56 @@ impl Output {
                 .client_kitty_chunks
                 .values()
                 .any(|chunks_by_pane| chunks_by_pane.values().any(|c| !c.is_empty()))
+    }
+    /// The `is_dirty` maps, sized, plus the clients that have entries in them.
+    ///
+    /// Runs on the screen thread and is only ever called when the diagnostic
+    /// fires, so it is deliberately `O(clients)` in the chunk maps (counts from
+    /// `len()`, bytes from `len() * size_of`): the whole point of the line is to
+    /// be readable while these maps hold hundreds of megabytes.
+    pub fn dirty_breakdown(&self) -> DirtyBreakdown {
+        let mut breakdown = DirtyBreakdown {
+            clauses: self.dirty_clauses(),
+            ..Default::default()
+        };
+        for (client_id, instructions) in &self.pre_vte_instructions {
+            breakdown.clients.insert(*client_id);
+            breakdown.pre_vte_instructions.account(
+                instructions.len(),
+                instructions.iter().map(|i| i.len()).sum(),
+            );
+        }
+        for (client_id, instructions) in &self.post_vte_instructions {
+            breakdown.clients.insert(*client_id);
+            breakdown.post_vte_instructions.account(
+                instructions.len(),
+                instructions.iter().map(|i| i.len()).sum(),
+            );
+        }
+        for (client_id, chunks) in &self.client_character_chunks {
+            breakdown.clients.insert(*client_id);
+            breakdown.client_character_chunks.account(
+                chunks.len(),
+                chunks.len() * std::mem::size_of::<CharacterChunk>(),
+            );
+        }
+        for (client_id, chunks) in &self.sixel_chunks {
+            breakdown.clients.insert(*client_id);
+            breakdown.sixel_chunks.account(
+                chunks.len(),
+                chunks.len() * std::mem::size_of::<SixelImageChunk>(),
+            );
+        }
+        for (client_id, chunks_by_pane) in &self.client_kitty_chunks {
+            breakdown.clients.insert(*client_id);
+            for chunks in chunks_by_pane.values() {
+                breakdown.client_kitty_chunks.account(
+                    chunks.len(),
+                    chunks.len() * std::mem::size_of::<KittyImageChunk>(),
+                );
+            }
+        }
+        breakdown
     }
     pub fn cursor_is_visible(
         &mut self,

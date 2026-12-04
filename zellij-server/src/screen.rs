@@ -2105,6 +2105,9 @@ pub(crate) struct Screen {
     client_kitty_host_state: Rc<RefCell<HashMap<ClientId, HostKittyState>>>,
     structured_render_clients: Rc<RefCell<HashMap<ClientId, StructuredClientState>>>,
     render_waits_for_ack: bool,
+    /// Consecutive render passes that found their output dirty, per render phase
+    /// - the "render loop did not settle" diagnostic. See `DirtStreaks`.
+    dirt_streaks: DirtStreaks,
     clipboard_paste_clients: HashMap<ClientId, Option<String>>,
     pending_client_vte_instructions: HashMap<ClientId, Vec<String>>,
     terminal_emulator_colors: Rc<RefCell<Palette>>,
@@ -2269,6 +2272,260 @@ pub(crate) struct Screen {
     pane_mirrors: mirror::PaneMirrors,
     mirror_connector: Arc<dyn zellij_utils::pane_mirror::MirrorConnector>,
     live_views: crate::pane_mirror::SharedLiveViews,
+}
+
+/// Which of `render_to_clients`' two passes a render pass belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenderPhase {
+    RegularClients,
+    Watchers,
+}
+
+impl RenderPhase {
+    const COUNT: usize = 2;
+    fn index(self) -> usize {
+        match self {
+            RenderPhase::RegularClients => 0,
+            RenderPhase::Watchers => 1,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            RenderPhase::RegularClients => "regular clients",
+            RenderPhase::Watchers => "watchers",
+        }
+    }
+}
+
+/// A run of consecutive render passes whose output was dirty the whole time.
+#[derive(Debug, Clone, Copy)]
+struct DirtStreak {
+    started_at: Instant,
+    last_observed_at: Instant,
+    passes: u32,
+    /// This streak has already produced its one log line.
+    logged: bool,
+}
+
+/// How long the output has to stay dirty before it is reported - long enough to
+/// be a loop rather than one heavy frame. A pass that finds the output clean
+/// ends the streak, and so does a gap longer than this between two passes: a
+/// render loop that stopped and later resumed is two streaks, not one.
+const DIRT_STREAK_LOG_AFTER: Duration = Duration::from_secs(2);
+/// At most one report per window, so a loop that keeps stopping and starting
+/// cannot flood the log.
+const DIRT_STREAK_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Whether the render-loop diagnostic may log. Off with
+/// `ZELLIJ_DIRTY_STREAK_LOG=0`.
+fn dirt_streak_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var(zellij_utils::consts::DIRT_STREAK_LOG_ENV_VAR)
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Tracks, per render phase, whether the screen thread has been asked to render
+/// again and again while the output stayed dirty - the signature of a render
+/// loop that never settles (the 2026-12-04 incident spent 195 CPU-minutes like
+/// this with no terminal input arriving).
+///
+/// Purely diagnostic: nothing here changes what is rendered or sent. The timing
+/// is passed in so the whole thing is testable without a clock.
+#[derive(Debug, Default)]
+struct DirtStreaks {
+    streaks: [Option<DirtStreak>; RenderPhase::COUNT],
+    last_logged: Option<Instant>,
+}
+
+impl DirtStreaks {
+    /// Record one render pass. Returns the streak and phase when this pass should
+    /// produce the (single, rate-limited) report for it.
+    fn observe(
+        &mut self,
+        phase: RenderPhase,
+        dirty: bool,
+        now: Instant,
+    ) -> Option<(DirtStreak, RenderPhase)> {
+        let streak = &mut self.streaks[phase.index()];
+        if streak.is_some_and(|streak| {
+            now.duration_since(streak.last_observed_at) > DIRT_STREAK_LOG_AFTER
+        }) {
+            // Too long since the last pass of this phase to be the same loop.
+            *streak = None;
+        }
+        if !dirty {
+            *streak = None;
+            return None;
+        }
+        let streak = streak.get_or_insert(DirtStreak {
+            started_at: now,
+            last_observed_at: now,
+            passes: 0,
+            logged: false,
+        });
+        streak.last_observed_at = now;
+        streak.passes += 1;
+        if streak.logged || now.duration_since(streak.started_at) < DIRT_STREAK_LOG_AFTER {
+            return None;
+        }
+        if self
+            .last_logged
+            .is_some_and(|last| now.duration_since(last) < DIRT_STREAK_LOG_INTERVAL)
+        {
+            return None;
+        }
+        streak.logged = true;
+        let report = (*streak, phase);
+        self.last_logged = Some(now);
+        Some(report)
+    }
+}
+
+#[cfg(test)]
+mod dirt_streak_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn at(base: Instant, millis: u64) -> Instant {
+        base + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn one_dirty_pass_is_not_a_loop() {
+        let base = Instant::now();
+        let mut streaks = DirtStreaks::default();
+        assert!(streaks
+            .observe(RenderPhase::RegularClients, true, at(base, 0))
+            .is_none());
+    }
+
+    #[test]
+    fn a_streak_that_stays_dirty_reports_once_after_the_threshold() {
+        let base = Instant::now();
+        let mut streaks = DirtStreaks::default();
+        let mut reports = vec![];
+        for millis in [0, 100, 500, 1500, 2000, 2100, 3000, 10_000] {
+            if let Some((streak, phase)) =
+                streaks.observe(RenderPhase::RegularClients, true, at(base, millis))
+            {
+                reports.push((streak.passes, phase));
+            }
+        }
+        assert_eq!(
+            reports,
+            vec![(5, RenderPhase::RegularClients)],
+            "the fifth pass is the first one past 2s, and it reports exactly once"
+        );
+    }
+
+    #[test]
+    fn a_clean_pass_ends_the_streak() {
+        let base = Instant::now();
+        let mut streaks = DirtStreaks::default();
+        for millis in [0, 1000, 1900] {
+            assert!(streaks
+                .observe(RenderPhase::RegularClients, true, at(base, millis))
+                .is_none());
+        }
+        assert!(streaks
+            .observe(RenderPhase::RegularClients, false, at(base, 1950))
+            .is_none());
+        assert!(
+            streaks
+                .observe(RenderPhase::RegularClients, true, at(base, 2000))
+                .is_none(),
+            "a pass after the output settled starts counting from zero again"
+        );
+    }
+
+    #[test]
+    fn a_long_gap_starts_a_new_streak() {
+        let base = Instant::now();
+        let mut streaks = DirtStreaks::default();
+        assert!(streaks
+            .observe(RenderPhase::RegularClients, true, at(base, 0))
+            .is_none());
+        assert!(
+            streaks
+                .observe(RenderPhase::RegularClients, true, at(base, 5000))
+                .is_none(),
+            "5s without a pass is not the same loop, however dirty it is now"
+        );
+    }
+
+    #[test]
+    fn reports_are_rate_limited_but_a_later_loop_is_reported_again() {
+        let base = Instant::now();
+        let mut streaks = DirtStreaks::default();
+        let mut reports = 0;
+        for millis in (0..=3000).step_by(100) {
+            if streaks
+                .observe(RenderPhase::RegularClients, true, at(base, millis))
+                .is_some()
+            {
+                reports += 1;
+            }
+        }
+        assert_eq!(reports, 1);
+        // the output settles, then a new loop starts a second later - still
+        // inside the rate-limit window, so it stays quiet
+        streaks.observe(RenderPhase::RegularClients, false, at(base, 3100));
+        for millis in (3200..=4100).step_by(100) {
+            if streaks
+                .observe(RenderPhase::RegularClients, true, at(base, millis))
+                .is_some()
+            {
+                reports += 1;
+            }
+        }
+        assert_eq!(reports, 1);
+        streaks.observe(RenderPhase::RegularClients, false, at(base, 4200));
+        for millis in (4300..=9000).step_by(100) {
+            if streaks
+                .observe(RenderPhase::RegularClients, true, at(base, millis))
+                .is_some()
+            {
+                reports += 1;
+            }
+        }
+        assert_eq!(reports, 1, "the window is a minute long");
+        streaks.observe(RenderPhase::RegularClients, false, at(base, 61_000));
+        for millis in (62_000..=65_000).step_by(100) {
+            if streaks
+                .observe(RenderPhase::RegularClients, true, at(base, millis))
+                .is_some()
+            {
+                reports += 1;
+            }
+        }
+        assert_eq!(reports, 2, "a loop after the window is reported again");
+    }
+
+    #[test]
+    fn the_two_render_phases_keep_their_own_streaks() {
+        let base = Instant::now();
+        let mut streaks = DirtStreaks::default();
+        for millis in [0, 500, 1000] {
+            assert!(streaks
+                .observe(RenderPhase::RegularClients, true, at(base, millis))
+                .is_none());
+        }
+        assert!(
+            streaks
+                .observe(RenderPhase::Watchers, true, at(base, 1100))
+                .is_none(),
+            "the watcher phase has only been dirty for one pass"
+        );
+        assert!(
+            streaks
+                .observe(RenderPhase::RegularClients, true, at(base, 2000))
+                .is_some(),
+            "the regular phase is the one that has been dirty for 2s"
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2489,6 +2746,7 @@ impl Screen {
             client_kitty_host_state: Rc::new(RefCell::new(HashMap::new())),
             structured_render_clients: Rc::new(RefCell::new(HashMap::new())),
             render_waits_for_ack: false,
+            dirt_streaks: DirtStreaks::default(),
             clipboard_paste_clients: HashMap::new(),
             pending_client_vte_instructions: HashMap::new(),
             style: client_attributes.style,
@@ -5993,6 +6251,7 @@ impl Screen {
                 .send_to_plugin(PluginInstruction::PaneRenderReport(pane_render_report));
 
             non_watcher_output_was_dirty = output.is_dirty();
+            self.observe_render_dirtiness(&output, RenderPhase::RegularClients);
 
             let mut bell_state_changed = false;
             let mut has_bell = false;
@@ -6182,7 +6441,9 @@ impl Screen {
                 }
 
                 // Send the rendered output to all watcher clients
-                if watcher_output.is_dirty() {
+                let watcher_output_is_dirty = watcher_output.is_dirty();
+                self.observe_render_dirtiness(&watcher_output, RenderPhase::Watchers);
+                if watcher_output_is_dirty {
                     let mut watcher_render_output: HashMap<ClientId, RenderPayload> =
                         HashMap::new();
 
@@ -6243,6 +6504,94 @@ impl Screen {
         }
 
         Ok(())
+    }
+
+    /// Report, once per streak and rate limited, a render loop that has not
+    /// settled: the output was dirty on every pass of this phase for longer than
+    /// `DIRT_STREAK_LOG_AFTER`.
+    ///
+    /// This runs on the screen thread and is the instrument for the failure this
+    /// exists for: when the thread spins with no terminal input, `is_dirty` says
+    /// yes every time and nothing says which of its clauses is holding. Cost when
+    /// it is not triggered is one `Instant::now()` plus a few field writes per
+    /// render pass; the maps are only walked (and no `RefCell` is borrowed) once
+    /// the streak has crossed its threshold.
+    fn observe_render_dirtiness(&mut self, output: &Output, phase: RenderPhase) {
+        let Some((streak, phase)) = self
+            .dirt_streaks
+            .observe(phase, output.is_dirty(), Instant::now())
+        else {
+            return;
+        };
+        if !dirt_streak_log_enabled() {
+            return;
+        }
+        let breakdown = output.dirty_breakdown();
+        log::warn!(
+            "render loop did not settle: {} dirty render pass(es) in {}ms for {} - dirty clauses [{}]; \
+             pre_vte {} client(s)/{} entry(ies)/~{}B, post_vte {} client(s)/{} entry(ies)/~{}B, \
+             character chunks {} client(s)/{} chunk(s)/~{}B, sixel {} client(s)/{} chunk(s)/~{}B, \
+             kitty {} client(s)/{} chunk(s)/~{}B; clients [{}]",
+            streak.passes,
+            Instant::now().duration_since(streak.started_at).as_millis(),
+            phase.name(),
+            breakdown.clauses.names().join(", "),
+            breakdown.pre_vte_instructions.clients,
+            breakdown.pre_vte_instructions.entries,
+            breakdown.pre_vte_instructions.bytes,
+            breakdown.post_vte_instructions.clients,
+            breakdown.post_vte_instructions.entries,
+            breakdown.post_vte_instructions.bytes,
+            breakdown.client_character_chunks.clients,
+            breakdown.client_character_chunks.entries,
+            breakdown.client_character_chunks.bytes,
+            breakdown.sixel_chunks.clients,
+            breakdown.sixel_chunks.entries,
+            breakdown.sixel_chunks.bytes,
+            breakdown.client_kitty_chunks.clients,
+            breakdown.client_kitty_chunks.entries,
+            breakdown.client_kitty_chunks.bytes,
+            self.describe_dirty_clients(&breakdown.clients),
+        );
+    }
+
+    /// Name each client with output queued and what it is: attached to which tab,
+    /// watching, structured, or neither (a `zellij action` connection that never
+    /// attaches - its output can never be serialized).
+    fn describe_dirty_clients(&self, clients: &BTreeSet<ClientId>) -> String {
+        let connected = self.connected_clients.borrow();
+        let structured = self.structured_render_clients.borrow();
+        clients
+            .iter()
+            .map(|client_id| {
+                let kind = if self.watcher_clients.contains_key(client_id) {
+                    "watcher".to_owned()
+                } else {
+                    match connected.get(client_id) {
+                        Some(is_web_client) => match self.active_tab_ids.get(client_id) {
+                            Some(tab_index) => format!(
+                                "attached to tab {}{}",
+                                tab_index,
+                                if *is_web_client { " (web)" } else { "" }
+                            ),
+                            None => "attached, no active tab".to_owned(),
+                        },
+                        None => "not attached (cli)".to_owned(),
+                    }
+                };
+                let structured = if structured
+                    .get(client_id)
+                    .map(|state| state.enabled)
+                    .unwrap_or(false)
+                {
+                    ", structured"
+                } else {
+                    ""
+                };
+                format!("{:?}: {}{}", client_id, kind, structured)
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
     /// Returns a mutable reference to this [`Screen`]'s tabs.

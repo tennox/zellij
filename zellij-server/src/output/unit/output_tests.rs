@@ -3184,3 +3184,85 @@ fn graphics_media_files_are_private_and_never_reuse_an_existing_file() {
     assert!(super::super::write_private_media(&path, b"other").is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"pixels");
 }
+
+#[test]
+fn dirty_clauses_name_the_clause_that_is_holding() {
+    let mut output = create_test_output();
+    let client_ids = create_test_clients(1);
+    let link_handler = Rc::new(RefCell::new(LinkHandler::new()));
+    output.add_clients(&client_ids, link_handler, None);
+
+    assert_eq!(
+        output.dirty_clauses().names(),
+        Vec::<&'static str>::new(),
+        "a fresh output holds no clause"
+    );
+
+    output.add_pre_vte_instruction_to_client(1, "\u{1b}[?25l");
+    let clauses = output.dirty_clauses();
+    assert_eq!(clauses.names(), vec!["pre_vte_instructions"]);
+    assert!(clauses.pre_vte_instructions);
+    assert!(!clauses.post_vte_instructions);
+    assert_eq!(
+        clauses.any(),
+        output.is_dirty(),
+        "is_dirty must agree with the clauses it is made of"
+    );
+
+    output.add_post_vte_instruction_to_client(1, "\u{1b}[?25h");
+    assert_eq!(
+        output.dirty_clauses().names(),
+        vec!["pre_vte_instructions", "post_vte_instructions"]
+    );
+}
+
+#[test]
+fn dirty_breakdown_sizes_the_maps_that_hold_output() {
+    let mut output = create_test_output();
+    let client_ids = create_test_clients(2);
+    let link_handler = Rc::new(RefCell::new(LinkHandler::new()));
+    output.add_clients(&client_ids, link_handler, None);
+    output.add_pre_vte_instruction_to_client(1, "\u{1b}[?25labc");
+    output
+        .add_character_chunks_to_client(2, vec![create_character_chunk_from_str("Hi", 0, 0)], None)
+        .unwrap();
+
+    let breakdown = output.dirty_breakdown();
+    assert_eq!(
+        breakdown.clients.iter().copied().collect::<Vec<_>>(),
+        vec![1, 2],
+        "every client with an entry is named once, in id order"
+    );
+
+    assert_eq!(breakdown.pre_vte_instructions.clients, 1);
+    assert_eq!(breakdown.pre_vte_instructions.entries, 1);
+    assert_eq!(
+        breakdown.pre_vte_instructions.bytes,
+        "\u{1b}[?25labc".len(),
+        "instruction bytes are exact"
+    );
+
+    assert_eq!(breakdown.client_character_chunks.clients, 2);
+    assert_eq!(
+        breakdown.client_character_chunks.entries, 1,
+        "client 1 has a registered but empty chunk list"
+    );
+    assert!(
+        breakdown.client_character_chunks.bytes > 0,
+        "chunk bytes are estimated from the entry count"
+    );
+    assert_eq!(breakdown.post_vte_instructions.clients, 0);
+    assert_eq!(breakdown.sixel_chunks.clients, 0);
+    assert_eq!(breakdown.client_kitty_chunks.clients, 0);
+}
+
+#[test]
+fn dirty_breakdown_names_a_client_it_could_never_serialize() {
+    // The condition the render-loop diagnostic exists for: output queued for a
+    // client that is not in the render set, so `serialize` never drains it.
+    let mut output = create_test_output();
+    output.add_pre_vte_instruction_to_client(7, "\u{1b}[?25l");
+    let breakdown = output.dirty_breakdown();
+    assert!(output.is_dirty());
+    assert_eq!(breakdown.clients.iter().copied().collect::<Vec<_>>(), vec![7]);
+}
