@@ -519,8 +519,8 @@ pub enum Action {
     },
     /// Query all tab names
     QueryTabNames,
-    /// Query information about the current pane and its tab
-    QueryPaneInfo(u32),
+    /// Query information about a pane and the tab it sits in
+    QueryPaneInfo(PaneId),
     /// Open a new tiled (embedded, non-floating) plugin pane
     /// Returns: Created pane ID (format: plugin_<id>)
     NewTiledPluginPane {
@@ -980,6 +980,7 @@ impl Action {
         cli_action: CliAction,
         get_current_dir: Box<dyn Fn() -> PathBuf>,
         config: Option<Config>,
+        target_session_name: Option<&str>,
     ) -> Result<Vec<Action>, String> {
         match cli_action {
             CliAction::Write { bytes, pane_id } => match pane_id {
@@ -2167,17 +2168,38 @@ impl Action {
                 }])
             },
             CliAction::QueryTabNames => Ok(vec![Action::QueryTabNames]),
-            CliAction::QueryPaneInfo => {
-                // Read ZELLIJ_PANE_ID from environment
-                match std::env::var("ZELLIJ_PANE_ID") {
-                    Ok(pane_id_str) => {
-                        match pane_id_str.parse::<u32>() {
-                            Ok(pane_id) => Ok(vec![Action::QueryPaneInfo(pane_id)]),
-                            Err(_) => Err("Invalid ZELLIJ_PANE_ID: not a number".to_string()),
+            CliAction::QueryPaneInfo { pane_id } => {
+                let raw_pane_id = match pane_id {
+                    Some(pane_id) => pane_id,
+                    None => {
+                        // A pane id is only meaningful in the session it was read in. The
+                        // ambient one is NOT: interpreting it in another session silently
+                        // answers about an unrelated pane (that may well exist there).
+                        let ambient_session =
+                            std::env::var("ZELLIJ_SESSION_NAME").unwrap_or_default();
+                        if let Some(target_session) = target_session_name {
+                            // Unknown is not "equal": an empty ambient name means this
+                            // process cannot prove the pane id belongs to the target.
+                            if target_session != ambient_session {
+                                let origin = if ambient_session.is_empty() {
+                                    "$ZELLIJ_PANE_ID comes from outside a session".to_string()
+                                } else {
+                                    format!(
+                                        "$ZELLIJ_PANE_ID belongs to session '{}', not to '{}'",
+                                        ambient_session, target_session
+                                    )
+                                };
+                                return Err(format!("{} - pass --pane-id", origin));
+                            }
                         }
+                        std::env::var("ZELLIJ_PANE_ID").map_err(|_| {
+                            "ZELLIJ_PANE_ID environment variable not set - run this command from within a Zellij session, or pass --pane-id".to_string()
+                        })?
                     },
-                    Err(_) => Err("ZELLIJ_PANE_ID environment variable not set - run this command from within a Zellij session".to_string()),
-                }
+                };
+                let pane_id = PaneId::from_str(&raw_pane_id)
+                    .map_err(|e| format!("Invalid pane id '{}': {}", raw_pane_id, e))?;
+                Ok(vec![Action::QueryPaneInfo(pane_id)])
             },
             CliAction::StartOrReloadPlugin { url, configuration } => {
                 let current_dir = get_current_dir();
@@ -2911,7 +2933,7 @@ mod tests {
             keys: vec!["Enter".to_string()],
             pane_id: None,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -2938,7 +2960,7 @@ mod tests {
             keys: vec!["Ctrl a".to_string()],
             pane_id: None,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -2964,7 +2986,7 @@ mod tests {
             keys: vec!["Ctrl a".to_string(), "F1".to_string(), "Enter".to_string()],
             pane_id: None,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 3);
@@ -2987,7 +3009,7 @@ mod tests {
             keys: vec!["Ctrl-a".to_string()],
             pane_id: None,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.contains("Use spaces instead of hyphens"));
@@ -2999,7 +3021,7 @@ mod tests {
             keys: vec!["Ctrll a".to_string()],
             pane_id: None,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.contains("Ctrl") || err.contains("modifier"));
@@ -3011,7 +3033,7 @@ mod tests {
             keys: vec!["a".to_string()],
             pane_id: Some("terminal_1".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3030,7 +3052,7 @@ mod tests {
             keys: vec!["a".to_string()],
             pane_id: Some("invalid_id".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.contains("Malformed pane id"));
@@ -3046,7 +3068,7 @@ mod tests {
         let cli_action = CliAction::ScrollUp {
             pane_id: Some("terminal_5".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3061,7 +3083,7 @@ mod tests {
     #[test]
     fn test_scroll_up_without_pane_id() {
         let cli_action = CliAction::ScrollUp { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3074,7 +3096,7 @@ mod tests {
         let cli_action = CliAction::ScrollDown {
             pane_id: Some("terminal_2".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3089,7 +3111,7 @@ mod tests {
     #[test]
     fn test_scroll_down_without_pane_id() {
         let cli_action = CliAction::ScrollDown { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3102,7 +3124,7 @@ mod tests {
         let cli_action = CliAction::ScrollToTop {
             pane_id: Some("terminal_1".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3117,7 +3139,7 @@ mod tests {
     #[test]
     fn test_scroll_to_top_without_pane_id() {
         let cli_action = CliAction::ScrollToTop { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3130,7 +3152,7 @@ mod tests {
         let cli_action = CliAction::ScrollToBottom {
             pane_id: Some("terminal_4".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3145,7 +3167,7 @@ mod tests {
     #[test]
     fn test_scroll_to_bottom_without_pane_id() {
         let cli_action = CliAction::ScrollToBottom { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3158,7 +3180,7 @@ mod tests {
         let cli_action = CliAction::PageScrollUp {
             pane_id: Some("terminal_6".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3173,7 +3195,7 @@ mod tests {
     #[test]
     fn test_page_scroll_up_without_pane_id() {
         let cli_action = CliAction::PageScrollUp { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3186,7 +3208,7 @@ mod tests {
         let cli_action = CliAction::PageScrollDown {
             pane_id: Some("terminal_8".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3201,7 +3223,7 @@ mod tests {
     #[test]
     fn test_page_scroll_down_without_pane_id() {
         let cli_action = CliAction::PageScrollDown { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3214,7 +3236,7 @@ mod tests {
         let cli_action = CliAction::HalfPageScrollUp {
             pane_id: Some("terminal_10".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3229,7 +3251,7 @@ mod tests {
     #[test]
     fn test_half_page_scroll_up_without_pane_id() {
         let cli_action = CliAction::HalfPageScrollUp { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3242,7 +3264,7 @@ mod tests {
         let cli_action = CliAction::HalfPageScrollDown {
             pane_id: Some("terminal_12".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3257,7 +3279,7 @@ mod tests {
     #[test]
     fn test_half_page_scroll_down_without_pane_id() {
         let cli_action = CliAction::HalfPageScrollDown { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3272,7 +3294,7 @@ mod tests {
             direction: Some(Direction::Left),
             pane_id: Some("terminal_3".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3297,7 +3319,7 @@ mod tests {
             direction: Some(Direction::Left),
             pane_id: None,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3317,7 +3339,7 @@ mod tests {
             direction: Some(Direction::Right),
             pane_id: Some("terminal_9".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3336,7 +3358,7 @@ mod tests {
             direction: Some(Direction::Right),
             pane_id: None,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3354,7 +3376,7 @@ mod tests {
         let cli_action = CliAction::MovePaneBackwards {
             pane_id: Some("terminal_11".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3369,7 +3391,7 @@ mod tests {
     #[test]
     fn test_move_pane_backwards_without_pane_id() {
         let cli_action = CliAction::MovePaneBackwards { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3382,7 +3404,7 @@ mod tests {
         let cli_action = CliAction::Clear {
             pane_id: Some("terminal_14".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3397,7 +3419,7 @@ mod tests {
     #[test]
     fn test_clear_without_pane_id() {
         let cli_action = CliAction::Clear { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3411,7 +3433,7 @@ mod tests {
             pane_id: Some("terminal_15".to_string()),
             ansi: false,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3430,7 +3452,7 @@ mod tests {
             pane_id: None,
             ansi: false,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3443,7 +3465,7 @@ mod tests {
         let cli_action = CliAction::ToggleFullscreen {
             pane_id: Some("terminal_16".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3458,7 +3480,7 @@ mod tests {
     #[test]
     fn test_toggle_fullscreen_without_pane_id() {
         let cli_action = CliAction::ToggleFullscreen { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3470,7 +3492,7 @@ mod tests {
         let cli_action = CliAction::ToggleNoUiFullscreen {
             pane_id: Some("terminal_16".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3485,7 +3507,7 @@ mod tests {
     #[test]
     fn test_toggle_no_ui_fullscreen_without_pane_id() {
         let cli_action = CliAction::ToggleNoUiFullscreen { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3498,7 +3520,7 @@ mod tests {
         let cli_action = CliAction::TogglePaneEmbedOrFloating {
             pane_id: Some("terminal_17".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3513,7 +3535,7 @@ mod tests {
     #[test]
     fn test_toggle_pane_embed_or_floating_without_pane_id() {
         let cli_action = CliAction::TogglePaneEmbedOrFloating { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3526,7 +3548,7 @@ mod tests {
         let cli_action = CliAction::ClosePane {
             pane_id: Some("terminal_18".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3541,7 +3563,7 @@ mod tests {
     #[test]
     fn test_close_pane_without_pane_id() {
         let cli_action = CliAction::ClosePane { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3555,7 +3577,7 @@ mod tests {
             name: "my-pane".to_string(),
             pane_id: Some("terminal_19".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3574,7 +3596,7 @@ mod tests {
             name: "my-pane".to_string(),
             pane_id: None,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3593,7 +3615,7 @@ mod tests {
         let cli_action = CliAction::UndoRenamePane {
             pane_id: Some("terminal_20".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3608,7 +3630,7 @@ mod tests {
     #[test]
     fn test_undo_rename_pane_without_pane_id() {
         let cli_action = CliAction::UndoRenamePane { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3621,7 +3643,7 @@ mod tests {
         let cli_action = CliAction::TogglePanePinned {
             pane_id: Some("terminal_21".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3636,7 +3658,7 @@ mod tests {
     #[test]
     fn test_toggle_pane_pinned_without_pane_id() {
         let cli_action = CliAction::TogglePanePinned { pane_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3646,7 +3668,7 @@ mod tests {
     #[test]
     fn test_toggle_mirror_resize() {
         let cli_action = CliAction::ToggleMirrorResize;
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3659,7 +3681,7 @@ mod tests {
         let cli_action = CliAction::ScrollUp {
             pane_id: Some("plugin_3".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3676,7 +3698,7 @@ mod tests {
         let cli_action = CliAction::ScrollUp {
             pane_id: Some("7".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3693,7 +3715,7 @@ mod tests {
         let cli_action = CliAction::ScrollUp {
             pane_id: Some("invalid_id".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.contains("Malformed pane id"));
@@ -3707,7 +3729,7 @@ mod tests {
     #[test]
     fn test_close_tab_with_tab_id() {
         let cli_action = CliAction::CloseTab { tab_id: Some(5) };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3722,7 +3744,7 @@ mod tests {
     #[test]
     fn test_close_tab_without_tab_id() {
         let cli_action = CliAction::CloseTab { tab_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3734,6 +3756,7 @@ mod tests {
         let result = Action::actions_from_cli(
             CliAction::SetDarkTheme,
             Box::new(|| PathBuf::from("/tmp")),
+            None,
             None,
         );
         let actions = result.expect("SetDarkTheme conversion should succeed");
@@ -3747,6 +3770,7 @@ mod tests {
             CliAction::SetLightTheme,
             Box::new(|| PathBuf::from("/tmp")),
             None,
+            None,
         );
         let actions = result.expect("SetLightTheme conversion should succeed");
         assert_eq!(actions.len(), 1);
@@ -3758,6 +3782,7 @@ mod tests {
         let result = Action::actions_from_cli(
             CliAction::ToggleTheme,
             Box::new(|| PathBuf::from("/tmp")),
+            None,
             None,
         );
         let actions = result.expect("ToggleTheme conversion should succeed");
@@ -3771,6 +3796,7 @@ mod tests {
             CliAction::DismissInfoPopups,
             Box::new(|| PathBuf::from("/tmp")),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(actions, vec![Action::DismissInfoPopups]);
@@ -3781,6 +3807,7 @@ mod tests {
         let actions = Action::actions_from_cli(
             CliAction::OpenContextMenu,
             Box::new(|| PathBuf::from("/tmp")),
+            None,
             None,
         )
         .unwrap();
@@ -3795,7 +3822,7 @@ mod tests {
             tab_index: None,
             tab_id: Some(3),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3815,7 +3842,7 @@ mod tests {
             tab_index: None,
             tab_id: None,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 2);
@@ -3827,7 +3854,7 @@ mod tests {
     #[test]
     fn test_undo_rename_tab_with_tab_id() {
         let cli_action = CliAction::UndoRenameTab { tab_id: Some(7) };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3842,7 +3869,7 @@ mod tests {
     #[test]
     fn test_undo_rename_tab_without_tab_id() {
         let cli_action = CliAction::UndoRenameTab { tab_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3853,7 +3880,7 @@ mod tests {
     #[test]
     fn test_toggle_active_sync_tab_with_tab_id() {
         let cli_action = CliAction::ToggleActiveSyncTab { tab_id: Some(2) };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3868,7 +3895,7 @@ mod tests {
     #[test]
     fn test_toggle_active_sync_tab_without_tab_id() {
         let cli_action = CliAction::ToggleActiveSyncTab { tab_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3879,7 +3906,7 @@ mod tests {
     #[test]
     fn test_toggle_floating_panes_with_tab_id() {
         let cli_action = CliAction::ToggleFloatingPanes { tab_id: Some(4) };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3894,7 +3921,7 @@ mod tests {
     #[test]
     fn test_toggle_floating_panes_without_tab_id() {
         let cli_action = CliAction::ToggleFloatingPanes { tab_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3905,7 +3932,7 @@ mod tests {
     #[test]
     fn test_previous_swap_layout_with_tab_id() {
         let cli_action = CliAction::PreviousSwapLayout { tab_id: Some(6) };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3920,7 +3947,7 @@ mod tests {
     #[test]
     fn test_previous_swap_layout_without_tab_id() {
         let cli_action = CliAction::PreviousSwapLayout { tab_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3931,7 +3958,7 @@ mod tests {
     #[test]
     fn test_next_swap_layout_with_tab_id() {
         let cli_action = CliAction::NextSwapLayout { tab_id: Some(8) };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3946,7 +3973,7 @@ mod tests {
     #[test]
     fn test_next_swap_layout_without_tab_id() {
         let cli_action = CliAction::NextSwapLayout { tab_id: None };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3960,7 +3987,7 @@ mod tests {
             direction: Direction::Right,
             tab_id: Some(10),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3979,7 +4006,7 @@ mod tests {
             direction: Direction::Right,
             tab_id: None,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -3999,7 +4026,7 @@ mod tests {
             pane_id: None,
             ansi: true,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4012,7 +4039,7 @@ mod tests {
             pane_id: Some("terminal_15".to_string()),
             ansi: true,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4033,7 +4060,7 @@ mod tests {
             pane_id: None,
             ansi: true,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4058,7 +4085,7 @@ mod tests {
             pane_id: Some("terminal_5".to_string()),
             ansi: true,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4076,7 +4103,7 @@ mod tests {
         let cli_action = CliAction::FocusPaneId {
             pane_id: "terminal_7".to_string(),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4093,7 +4120,7 @@ mod tests {
         let cli_action = CliAction::FocusPaneId {
             pane_id: "3".to_string(),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4110,7 +4137,7 @@ mod tests {
         let cli_action = CliAction::FocusPaneId {
             pane_id: "plugin_2".to_string(),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4127,7 +4154,7 @@ mod tests {
         let cli_action = CliAction::FocusPaneId {
             pane_id: "invalid_id".to_string(),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_err());
     }
 
@@ -4148,7 +4175,7 @@ mod tests {
             block_until_exit_failure: false,
             no_focus: false,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4185,7 +4212,7 @@ mod tests {
             block_until_exit_failure: false,
             no_focus: false,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_err());
     }
 
@@ -4199,7 +4226,7 @@ mod tests {
             retain_existing_plugin_panes: false,
             apply_only_to_active_tab: false,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4223,7 +4250,7 @@ mod tests {
             cwd: None,
             close_current: false,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4250,7 +4277,7 @@ mod tests {
             cwd: None,
             close_current: false,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_err());
     }
 
@@ -4295,6 +4322,7 @@ mod tests {
             new_pane_cli_action(false, Some("top:double,rounded")),
             Box::new(|| PathBuf::from("/tmp")),
             None,
+            None,
         );
         let actions = result.unwrap();
         match &actions[0] {
@@ -4329,7 +4357,7 @@ mod tests {
             *cli_blocking = blocking;
         }
         let actions =
-            Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None).unwrap();
+            Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None).unwrap();
         match actions.into_iter().next() {
             Some(Action::NewTiledPane { command, .. })
             | Some(Action::NewFloatingPane { command, .. })
@@ -4360,6 +4388,7 @@ mod tests {
             new_pane_cli_action(true, Some("heavy")),
             Box::new(|| PathBuf::from("/tmp")),
             None,
+            None,
         );
         let actions = result.unwrap();
         match &actions[0] {
@@ -4382,6 +4411,7 @@ mod tests {
             new_pane_cli_action(false, None),
             Box::new(|| PathBuf::from("/tmp")),
             None,
+            None,
         );
         let actions = result.unwrap();
         match &actions[0] {
@@ -4396,6 +4426,7 @@ mod tests {
             new_pane_cli_action(false, Some("squiggly")),
             Box::new(|| PathBuf::from("/tmp")),
             None,
+            None,
         );
         assert!(result.is_err());
     }
@@ -4406,7 +4437,7 @@ mod tests {
             pane_id: "plugin_4".to_string(),
             border_style: Some("bottom:heavy".to_string()),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
         match &actions[0] {
@@ -4434,7 +4465,7 @@ mod tests {
             border_style: None,
         };
         let actions =
-            Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None).unwrap();
+            Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None).unwrap();
         match &actions[0] {
             Action::SetPaneBorderStyle { border_style, .. } => {
                 assert!(border_style.is_empty());
@@ -4450,7 +4481,7 @@ mod tests {
             border_style: None,
         };
         assert!(
-            Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None).is_err()
+            Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None).is_err()
         );
     }
 
@@ -4467,7 +4498,7 @@ mod tests {
             border_style: Some("double".to_string()),
         };
         let actions =
-            Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None).unwrap();
+            Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None).unwrap();
         match &actions[0] {
             Action::ChangeFloatingPaneCoordinates { coordinates, .. } => {
                 assert_eq!(
@@ -4521,7 +4552,7 @@ mod tests {
             border_style: None,
             notify: Default::default(),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4567,7 +4598,7 @@ mod tests {
             border_style: None,
             notify: Default::default(),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4613,7 +4644,7 @@ mod tests {
             border_style: None,
             notify: Default::default(),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4661,7 +4692,7 @@ mod tests {
             border_style: None,
             notify: Default::default(),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Malformed pane id"));
     }
@@ -4700,7 +4731,7 @@ mod tests {
             border_style: None,
             notify: Default::default(),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4746,7 +4777,7 @@ mod tests {
             border_style: None,
             notify: Default::default(),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4792,7 +4823,7 @@ mod tests {
             border_style: None,
             notify: Default::default(),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4825,7 +4856,7 @@ mod tests {
             tab_id: Some(4),
             border_style: None,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4858,7 +4889,7 @@ mod tests {
             tab_id: None,
             border_style: None,
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4904,7 +4935,7 @@ mod tests {
             border_style: None,
             notify: Default::default(),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4950,7 +4981,7 @@ mod tests {
             border_style: None,
             notify: Default::default(),
         };
-        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None);
+        let result = Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None);
         assert!(result.is_ok());
         let actions = result.unwrap();
         assert_eq!(actions.len(), 1);
@@ -4974,7 +5005,7 @@ mod tests {
             clear,
             command: command.into_iter().map(|c| c.to_string()).collect(),
         };
-        Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None)
+        Action::actions_from_cli(cli_action, Box::new(|| PathBuf::from("/tmp")), None, None)
     }
 
     #[test]

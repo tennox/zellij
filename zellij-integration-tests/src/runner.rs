@@ -946,6 +946,7 @@ impl TestSession {
             cli_action,
             Box::new(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))),
             Some(self.config.clone()),
+            None,
         )
         .expect("failed to build cli actions");
         let (fake_client_os_api, _fake_client_handle) = FakeClientOsApi::new(self.size, None);
@@ -1034,6 +1035,7 @@ impl TestSession {
             cli_action,
             Box::new(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))),
             Some(self.config.clone()),
+            None,
         )
         .expect("failed to build cli actions");
         let (fake_client_os_api, fake_client_handle) = self.cli_os_api(caller);

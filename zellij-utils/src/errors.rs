@@ -486,7 +486,7 @@ pub enum ScreenContext {
     OverrideLayout,
     OverrideLayoutComplete,
     QueryTabNames,
-    QueryPaneInfo,
+    SessionName,
     NewTiledPluginPane,
     StartOrReloadPluginPane,
     NewFloatingPluginPane,
