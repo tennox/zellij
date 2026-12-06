@@ -1106,7 +1106,10 @@ impl TryFrom<ProtobufAction> for Action {
             },
             Some(ProtobufActionName::QueryPaneInfo) => match protobuf_action.optional_payload {
                 Some(OptionalPayload::QueryPaneInfoPayload(payload)) => {
-                    Ok(Action::QueryPaneInfo(payload.pane_id))
+                    let protobuf_pane_id = payload
+                        .pane_id
+                        .ok_or("QueryPaneInfo requires a pane_id payload")?;
+                    Ok(Action::QueryPaneInfo(PaneId::try_from(protobuf_pane_id)?))
                 },
                 None => Err("QueryPaneInfo requires a pane_id payload"),
                 _ => Err("QueryPaneInfo received wrong payload type"),
@@ -2414,7 +2417,9 @@ impl TryFrom<Action> for ProtobufAction {
             Action::QueryPaneInfo(pane_id) => Ok(ProtobufAction {
                 name: ProtobufActionName::QueryPaneInfo as i32,
                 optional_payload: Some(OptionalPayload::QueryPaneInfoPayload(
-                    QueryPaneInfoPayload { pane_id }
+                    QueryPaneInfoPayload {
+                        pane_id: Some(ProtobufPaneId::try_from(pane_id)?),
+                    },
                 )),
             }),
             Action::NewTiledPluginPane {
