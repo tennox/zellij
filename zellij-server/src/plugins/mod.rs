@@ -252,6 +252,11 @@ pub enum PluginInstruction {
     RecordPluginError(PluginId, error_log::ErrorReport),
     /// A plugin instance's commands ran into errors: take all it gathered.
     RecordPluginErrors(PluginId, error_log::ErrorReports),
+    /// A plugin instance subscribed to or unsubscribed from `PaneRenderReport`,
+    /// or an instance holding such a subscription went away.
+    PaneRenderReportSubscriptionsChanged,
+    /// A pane closed: forget its last-known contents.
+    PrunePaneRenderReport(zellij_utils::data::PaneId),
     /// A plugin subscribed to or unsubscribed from `PluginApiTrace`.
     ApiTraceSubscriptionsChanged,
     /// Send the trace records waiting to the trace's subscribers.
@@ -376,6 +381,12 @@ impl From<&PluginInstruction> for PluginContext {
             PluginInstruction::ApiTraceSubscriptionsChanged => {
                 PluginContext::ApiTraceSubscriptionsChanged
             },
+            PluginInstruction::PaneRenderReportSubscriptionsChanged => {
+                PluginContext::PaneRenderReportSubscriptionsChanged
+            },
+            PluginInstruction::PrunePaneRenderReport(..) => {
+                PluginContext::PrunePaneRenderReport
+            },
             PluginInstruction::RedactDiagnostics(..) => PluginContext::RedactDiagnostics,
             PluginInstruction::FlushApiTrace => PluginContext::FlushApiTrace,
             PluginInstruction::ChangePluginHostDir(..) => PluginContext::ChangePluginHostDir,
@@ -456,6 +467,16 @@ pub(crate) fn plugin_thread_main(
         default_keybinds,
     );
     wasm_bridge.set_redacting_diagnostics(redact_diagnostics);
+
+    // Plugins load here and subscribe asynchronously, so nothing subscribes yet;
+    // `Screen` starts out assuming a consumer and needs to be told otherwise, or
+    // it builds a report nobody reads forever. Every later change is reported by
+    // `PaneRenderReportSubscriptionsChanged`.
+    let _ = bus
+        .senders
+        .send_to_screen(ScreenInstruction::SetPaneRenderReportConsumers(
+            wasm_bridge.has_pane_render_report_consumers(),
+        ));
 
     for run_plugin_or_alias in background_plugins {
         load_background_plugin(
@@ -1196,6 +1217,15 @@ pub(crate) fn plugin_thread_main(
             PluginInstruction::ApiTraceSubscriptionsChanged => {
                 wasm_bridge.refresh_api_trace();
             },
+            PluginInstruction::PaneRenderReportSubscriptionsChanged => {
+                let consumers = wasm_bridge.has_pane_render_report_consumers();
+                let _ = bus
+                    .senders
+                    .send_to_screen(ScreenInstruction::SetPaneRenderReportConsumers(consumers));
+            },
+            PluginInstruction::PrunePaneRenderReport(pane_id) => {
+                wasm_bridge.prune_pane_render_report(pane_id);
+            },
             PluginInstruction::RedactDiagnostics(redact) => {
                 wasm_bridge.set_redacting_diagnostics(redact);
             },
@@ -1722,6 +1752,12 @@ pub(crate) fn plugin_thread_main(
                 wasm_bridge
                     .handle_pane_render_report(pane_render_report, shutdown_send.clone())
                     .non_fatal();
+                // The screen thread holds at most one report in flight and one
+                // merged pending; this is what releases the next one, so a report
+                // is never waiting for the next pass to be delivered.
+                let _ = bus
+                    .senders
+                    .send_to_screen(ScreenInstruction::PaneRenderReportHandled);
             },
             PluginInstruction::UserInput {
                 client_id,

@@ -2055,6 +2055,27 @@ pub struct Output {
     styled_underlines: bool,
     osc8_hyperlinks: bool,
     pane_render_report: PaneRenderReport,
+    /// Do not build the pane render report for this pass. Only something that
+    /// consumes it (a plugin subscribed to pane render reports, a CLI/web pane
+    /// render subscriber) makes it worth building - it is a full copy of every
+    /// rendered pane's viewport, per client. A flag rather than a "collect"
+    /// because `Output::default()` is what the tests render into, and they do
+    /// expect a report.
+    pub skip_pane_render_report: bool,
+    /// What each client was last given of each pane, as that pane's
+    /// `contents_change_counter` at the time. Seeded from `Screen` before the
+    /// pass and handed back after it: a pane is only materialized when its
+    /// counter moved past the recorded one.
+    pane_contents_records: HashMap<(ClientId, zellij_utils::data::PaneId), u64>,
+    /// The panes this pass materialized, to be committed to the records only
+    /// when the report is actually delivered (`Screen` owns that decision).
+    pane_contents_staged: HashMap<(ClientId, zellij_utils::data::PaneId), u64>,
+    /// Clients this pass wrote raw VTE for. Raw VTE is written as a post-VTE
+    /// instruction that moves the host cursor to the pane origin and dumps
+    /// escape sequences there (kitty passthrough, synchronized output) - it is
+    /// deliberately not a rendered asset, so `has_rendered_assets` cannot see
+    /// it, and a pass that wrote only raw VTE moved the cursor without drawing.
+    host_cursor_may_have_moved: HashSet<ClientId>,
     pub(crate) synchronized_render_deadline: Option<std::time::Instant>,
     pub collect_ansi_pane_contents: bool,
     cursor_coordinates: Option<(usize, usize)>,
@@ -2933,6 +2954,92 @@ impl Output {
     ) {
         self.pane_render_report
             .add_pane_contents(client_ids, pane_id.into(), pane_contents);
+    }
+    /// Materialize `pane_contents` for these clients, but only when they have not
+    /// been given this pane at `change_counter` yet - and remember that it was
+    /// materialized.
+    ///
+    /// This is what keeps the per-pass allocator proportional to what actually
+    /// changed rather than to the tab's size: the report used to carry the whole
+    /// viewport of every rendered pane on every pass.
+    pub fn add_pane_contents_if_changed(
+        &mut self,
+        client_ids: &[ClientId],
+        pane_id: PaneId,
+        change_counter: u64,
+        record_delivery: bool,
+        pane_contents: impl FnOnce() -> PaneContents,
+    ) {
+        if !self.pane_contents_need_materializing(client_ids, pane_id.into(), change_counter) {
+            return;
+        }
+        self.add_pane_contents(client_ids, pane_id, pane_contents());
+        if record_delivery {
+            for client_id in client_ids {
+                self.pane_contents_staged
+                    .insert((*client_id, pane_id.into()), change_counter);
+            }
+        }
+    }
+    pub fn add_pane_contents_with_ansi_if_changed(
+        &mut self,
+        client_ids: &[ClientId],
+        pane_id: PaneId,
+        change_counter: u64,
+        record_delivery: bool,
+        pane_contents: impl FnOnce() -> PaneContents,
+    ) {
+        if !self.pane_contents_need_materializing(client_ids, pane_id.into(), change_counter) {
+            return;
+        }
+        self.add_pane_contents_with_ansi(client_ids, pane_id, pane_contents());
+        if record_delivery {
+            for client_id in client_ids {
+                self.pane_contents_staged
+                    .insert((*client_id, pane_id.into()), change_counter);
+            }
+        }
+    }
+    fn pane_contents_need_materializing(
+        &self,
+        client_ids: &[ClientId],
+        pane_id: zellij_utils::data::PaneId,
+        change_counter: u64,
+    ) -> bool {
+        if self.skip_pane_render_report {
+            return false;
+        }
+        client_ids.iter().any(|client_id| {
+            self.pane_contents_records
+                .get(&(*client_id, pane_id))
+                .map(|recorded_counter| recorded_counter != &change_counter)
+                .unwrap_or(true)
+        })
+    }
+    pub fn set_pane_contents_records(
+        &mut self,
+        records: HashMap<(ClientId, zellij_utils::data::PaneId), u64>,
+    ) {
+        self.pane_contents_records = records;
+    }
+    pub fn take_pane_contents_records(
+        &mut self,
+    ) -> HashMap<(ClientId, zellij_utils::data::PaneId), u64> {
+        std::mem::take(&mut self.pane_contents_records)
+    }
+    pub fn take_staged_pane_contents_records(
+        &mut self,
+    ) -> HashMap<(ClientId, zellij_utils::data::PaneId), u64> {
+        std::mem::take(&mut self.pane_contents_staged)
+    }
+    pub fn note_host_cursor_may_have_moved(
+        &mut self,
+        client_ids: impl Iterator<Item = ClientId>,
+    ) {
+        self.host_cursor_may_have_moved.extend(client_ids);
+    }
+    pub fn host_cursor_may_have_moved(&self, client_id: ClientId) -> bool {
+        self.host_cursor_may_have_moved.contains(&client_id)
     }
     pub fn add_pane_contents_with_ansi(
         &mut self,

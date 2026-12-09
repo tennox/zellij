@@ -1809,6 +1809,14 @@ fn subscribe(env: &PluginEnv, event_list: HashSet<EventType>) -> Result<()> {
                 },
             ));
     }
+    if event_list.contains(&EventType::PaneRenderReport) {
+        // Subscribing makes the pane render report worth building. Told from here
+        // rather than recomputed on every pass: `Screen` would have to walk every
+        // plugin instance's subscription set to answer it.
+        let _ = env
+            .senders
+            .send_to_plugin(PluginInstruction::PaneRenderReportSubscriptionsChanged);
+    }
     env.senders
         .send_to_plugin(PluginInstruction::PluginSubscribedToEvents(
             env.plugin_id,
@@ -1889,6 +1897,11 @@ fn unsubscribe(env: &PluginEnv, event_list: HashSet<EventType>) -> Result<()> {
                     plugin_id: env.plugin_id,
                 },
             ));
+    }
+    if event_list.contains(&EventType::PaneRenderReport) {
+        let _ = env
+            .senders
+            .send_to_plugin(PluginInstruction::PaneRenderReportSubscriptionsChanged);
     }
     Ok(())
 }

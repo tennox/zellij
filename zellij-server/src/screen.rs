@@ -1213,6 +1213,11 @@ pub enum ScreenInstruction {
     SetLiveViewReleaseKey(Option<String>),
     DesktopNotificationResponse(Vec<u8>, ClientId),
     UpdateBackgroundPluginSubscriptions(PluginId, ClientId, HashSet<EventType>),
+    /// The plugin thread finished handling a pane render report: the next
+    /// coalesced one may be handed over.
+    PaneRenderReportHandled,
+    /// Whether any plugin instance subscribes to `EventType::PaneRenderReport`.
+    SetPaneRenderReportConsumers(bool),
     ClearHintTextCache,
     BroadcastModeUpdate(ModeInfo, Option<ClientId>), // ModeInfo, optional specific client_id (None = all clients)
     // Pane-targeting CLI variants
@@ -1732,6 +1737,12 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::UpdateBackgroundPluginSubscriptions(..) => {
                 ScreenContext::UpdateBackgroundPluginSubscriptions
             },
+            ScreenInstruction::PaneRenderReportHandled => {
+                ScreenContext::PaneRenderReportHandled
+            },
+            ScreenInstruction::SetPaneRenderReportConsumers(..) => {
+                ScreenContext::SetPaneRenderReportConsumers
+            },
             ScreenInstruction::ClearHintTextCache => ScreenContext::ClearHintTextCache,
             ScreenInstruction::BroadcastModeUpdate(..) => ScreenContext::BroadcastModeUpdate,
             // Pane-targeting CLI variants
@@ -2190,6 +2201,27 @@ pub(crate) struct Screen {
     cached_layouts: Vec<LayoutInfo>,
     cached_layout_errors: Vec<LayoutWithError>,
     pane_render_subscribers: HashMap<ClientId, PaneRenderSubscription>,
+    /// Whether anything consumes the pane render report: a plugin instance
+    /// subscribed to `EventType::PaneRenderReport` (counted by the plugin
+    /// thread, which owns the subscription sets) or a CLI/web pane render
+    /// subscriber. When nothing does, the report - a full copy of every rendered
+    /// pane's viewport, per client - is not built at all.
+    pane_render_report_consumers: bool,
+    /// A coalesced report is on its way to the plugin thread and has not been
+    /// handled yet.
+    pane_render_report_in_flight: bool,
+    /// The passes that arrived while one report was in flight, merged into one:
+    /// at most one report waits, whatever the pass rate.
+    pending_pane_render_report: PaneRenderReport,
+    /// What each client was last given of each pane, as the pane's
+    /// `contents_change_counter` at delivery - the diff base of the report. Only
+    /// committed when a report carrying the pane is actually handed over.
+    pane_contents_records: HashMap<(ClientId, zellij_utils::data::PaneId), u64>,
+    /// The materializations the pending report carries, committed with it.
+    pending_pane_contents_records: HashMap<(ClientId, zellij_utils::data::PaneId), u64>,
+    /// Reports coalesced since the last "deferred" warning, for its message.
+    deferred_pane_render_reports: u64,
+    last_pane_render_report_deferred_warning: Option<Instant>,
     event_subscribers: event_subscribers::EventSubscribers,
     background_plugin_subscriptions: HashMap<(PluginId, ClientId), HashSet<EventType>>,
     last_reported_plugin_tab_indices: HashMap<PluginId, usize>,
@@ -2315,6 +2347,17 @@ const DIRT_STREAK_LOG_AFTER: Duration = Duration::from_secs(2);
 /// At most one report per window, so a loop that keeps stopping and starting
 /// cannot flood the log.
 const DIRT_STREAK_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The most a coalesced pane render report waiting for the plugin thread may
+/// hold. One full report (every rendered pane's viewport, per client) is far
+/// below this - a pending report can never exceed that - so reaching it means
+/// the plugin thread is hopelessly behind and the report is dropped rather than
+/// grown.
+const MAX_PENDING_PANE_RENDER_REPORT_BYTES: usize = 64 * 1024 * 1024;
+/// At most one "pane render report deferred" warning per window: the condition
+/// persists for as long as the plugin thread lags, and the log must not become
+/// the next runaway.
+const PANE_RENDER_REPORT_DEFERRED_WARNING_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Whether the render-loop diagnostic may log. Off with
 /// `ZELLIJ_DIRTY_STREAK_LOG=0`.
@@ -2825,6 +2868,16 @@ impl Screen {
             cached_layouts: vec![],
             cached_layout_errors: vec![],
             pane_render_subscribers: HashMap::new(),
+            // Starts as a consumer: a wrong-high count costs the old work, a
+            // wrong-low one would leave a subscriber without reports. The plugin
+            // thread corrects it as soon as it knows.
+            pane_render_report_consumers: true,
+            pane_render_report_in_flight: false,
+            pending_pane_render_report: Default::default(),
+            pane_contents_records: HashMap::new(),
+            pending_pane_contents_records: HashMap::new(),
+            deferred_pane_render_reports: 0,
+            last_pane_render_report_deferred_warning: None,
             event_subscribers: Default::default(),
             pane_mirrors: Default::default(),
             mirror_connector: Arc::new(zellij_utils::remote_mirror::RoutingConnector),
@@ -6211,6 +6264,11 @@ impl Screen {
 
             output.collect_ansi_pane_contents =
                 self.pane_render_subscribers.values().any(|s| s.ansi);
+            // A pass nobody consumes the pane render report on must not build it:
+            // in the incident's shape (216 panes, no subscribing plugin, no CLI
+            // subscriber) that materialization was the per-pass allocator.
+            output.skip_pane_render_report = !self.pane_render_report_is_consumed();
+            output.set_pane_contents_records(std::mem::take(&mut self.pane_contents_records));
 
             for (tab_index, tab) in &mut self.tabs {
                 if tab.has_selectable_tiled_panes() {
@@ -6239,16 +6297,16 @@ impl Screen {
                     .send_to_background_jobs(BackgroundJob::RenderToClientsAt(deadline));
             }
             let pane_render_report = output.drain_pane_render_report();
+            self.pane_contents_records = output.take_pane_contents_records();
+            let staged_pane_contents_records = output.take_staged_pane_contents_records();
 
-            // Subscriber delivery — gated behind is_empty() for zero overhead
+            // Subscriber delivery - reads the report here, before it is queued for
+            // the plugin thread, so the CLI/web path is unaffected by coalescing.
             if !self.pane_render_subscribers.is_empty() {
                 self.deliver_to_pane_subscribers_from_report(&pane_render_report);
             }
 
-            let _ = self
-                .bus
-                .senders
-                .send_to_plugin(PluginInstruction::PaneRenderReport(pane_render_report));
+            self.queue_pane_render_report(pane_render_report, staged_pane_contents_records);
 
             non_watcher_output_was_dirty = output.is_dirty();
             self.observe_render_dirtiness(&output, RenderPhase::RegularClients);
@@ -6388,6 +6446,10 @@ impl Screen {
                     self.sixel_host_capabilities.clone(),
                     self.structured_render_clients.clone(),
                 );
+
+                // No consumer reads a watcher frame's pane render report, and the
+                // report is never drained from this `Output`.
+                watcher_output.skip_pane_render_report = true;
 
                 let focused_tab_index_of_followed_client_id =
                     *self.active_tab_ids.get(&followed_client_id).unwrap_or(&0);
@@ -7470,6 +7532,14 @@ impl Screen {
         self.client_display_slots.borrow_mut().remove(&client_id);
         self.release_structured_render_state(client_id);
         self.pane_render_subscribers.remove(&client_id);
+        // The report is per client: a departed client's entries are materialized
+        // by nobody, and its recorded counters would otherwise live as long as the
+        // session does.
+        self.pane_contents_records
+            .retain(|(recorded_client_id, _), _| recorded_client_id != &client_id);
+        self.pending_pane_contents_records
+            .retain(|(recorded_client_id, _), _| recorded_client_id != &client_id);
+        self.pending_pane_render_report.remove_client(client_id);
         self.event_subscribers.remove(&client_id);
         self.background_plugin_subscriptions
             .retain(|(_plugin_id, c_id), _subscriptions| c_id != &client_id);
@@ -11104,6 +11174,108 @@ impl Screen {
             );
         }
     }
+    fn pane_render_report_is_consumed(&self) -> bool {
+        self.pane_render_report_consumers || !self.pane_render_subscribers.is_empty()
+    }
+    /// Coalesce this pass' pane render report onto the plugin thread: at most one
+    /// report is in flight, and at most one merged report waits behind it.
+    ///
+    /// `to_plugin` is unbounded (`lib.rs`) and the report is a full map of every
+    /// rendered pane's viewport per client, built on every pass. A plugin thread
+    /// that is slower than the pass rate (97 plugin instances, a blocking WASM
+    /// call) therefore accumulated reports without any ceiling. Merging keeps the
+    /// newest contents per pane, so what a plugin can miss is an intermediate
+    /// state between two plugin-thread iterations - never the current contents,
+    /// and never the order of a pane's changes.
+    ///
+    /// The bound: at most two reports exist (one in flight, one merged pending),
+    /// and a merged report cannot exceed one full report because every pane
+    /// appears in it at most once. `MAX_PENDING_PANE_RENDER_REPORT_BYTES` is the
+    /// second line of defence behind that.
+    fn queue_pane_render_report(
+        &mut self,
+        report: PaneRenderReport,
+        staged_pane_contents_records: HashMap<(ClientId, zellij_utils::data::PaneId), u64>,
+    ) {
+        if report.is_empty() {
+            return;
+        }
+        if self.pane_render_report_in_flight {
+            self.deferred_pane_render_reports += 1;
+            self.warn_pane_render_report_deferred();
+        }
+        self.pending_pane_render_report.merge(report);
+        // Held back until the report is handed over: a pending report that never
+        // leaves is not a delivery, and with a delta report a wrongly recorded
+        // pane would be lost for good.
+        self.pending_pane_contents_records
+            .extend(staged_pane_contents_records);
+        if self.pending_pane_render_report.approx_bytes() > MAX_PENDING_PANE_RENDER_REPORT_BYTES {
+            // More than one full report is pending, which means the plugin thread
+            // is hopelessly behind. Drop the pending report so its memory cannot
+            // grow past the cap, and drop its records with it: the next pass
+            // materializes those panes again, so nothing is lost for good.
+            self.warn_pending_pane_render_report_dropped(
+                self.pending_pane_render_report.approx_bytes(),
+            );
+            self.pending_pane_render_report = PaneRenderReport::default();
+            self.pending_pane_contents_records.clear();
+        }
+        self.flush_pane_render_report();
+    }
+    /// Hand the pending report to the plugin thread, unless one is still in
+    /// flight. Records the panes it carries as delivered.
+    fn flush_pane_render_report(&mut self) {
+        if self.pane_render_report_in_flight || self.pending_pane_render_report.is_empty() {
+            return;
+        }
+        for (client_and_pane, change_counter) in self.pending_pane_contents_records.drain() {
+            self.pane_contents_records
+                .insert(client_and_pane, change_counter);
+        }
+        let report = std::mem::take(&mut self.pending_pane_render_report);
+        self.pane_render_report_in_flight = true;
+        let _ = self
+            .bus
+            .senders
+            .send_to_plugin(PluginInstruction::PaneRenderReport(report));
+    }
+    fn warn_pending_pane_render_report_dropped(&mut self, bytes: usize) {
+        let now = Instant::now();
+        if let Some(last_warning) = self.last_pane_render_report_deferred_warning {
+            if now.duration_since(last_warning) < PANE_RENDER_REPORT_DEFERRED_WARNING_INTERVAL {
+                return;
+            }
+        }
+        self.last_pane_render_report_deferred_warning = Some(now);
+        log::warn!(
+            "dropped a {} byte pending pane render report: the plugin thread is too far behind to deliver it",
+            bytes
+        );
+    }
+    fn warn_pane_render_report_deferred(&mut self) {
+        let now = Instant::now();
+        let should_warn = self
+            .last_pane_render_report_deferred_warning
+            .map(|last_warning| {
+                now.duration_since(last_warning) >= PANE_RENDER_REPORT_DEFERRED_WARNING_INTERVAL
+            })
+            .unwrap_or(true);
+        if !should_warn {
+            return;
+        }
+        self.last_pane_render_report_deferred_warning = Some(now);
+        log::warn!(
+            "the plugin thread is behind: coalesced {} pane render report(s), {} pane(s) pending",
+            self.deferred_pane_render_reports,
+            self.pending_pane_render_report
+                .all_pane_contents
+                .values()
+                .map(|panes| panes.len())
+                .sum::<usize>()
+        );
+        self.deferred_pane_render_reports = 0;
+    }
     fn deliver_to_pane_subscribers_from_report(&mut self, report: &PaneRenderReport) {
         let Some(pane_map) = report.all_pane_contents.values().next() else {
             return;
@@ -11220,6 +11392,18 @@ impl Screen {
         if let zellij_utils::data::PaneId::Plugin(plugin_pane_id) = pane_id {
             self.forget_live_views_of_closed_pane(plugin_pane_id);
         }
+        // Pane ids are monotonic, so a stale record cannot suppress a report for a
+        // future pane - this is hygiene for a session that opens and closes panes
+        // for days, not a correctness invariant.
+        self.pane_contents_records
+            .retain(|(_, recorded_pane_id), _| recorded_pane_id != &pane_id);
+        self.pending_pane_contents_records
+            .retain(|(_, recorded_pane_id), _| recorded_pane_id != &pane_id);
+        self.pending_pane_render_report.remove_pane(pane_id);
+        let _ = self
+            .bus
+            .senders
+            .send_to_plugin(PluginInstruction::PrunePaneRenderReport(pane_id));
         let mut dead_subscribers = Vec::new();
 
         for (subscriber_id, subscription) in &mut self.pane_render_subscribers {
@@ -16641,6 +16825,13 @@ pub(crate) fn screen_thread_main(
                         .extend(subscriptions);
                     screen.report_pane_and_tab_state_to_plugin(plugin_id, client_id)?;
                 }
+            },
+            ScreenInstruction::SetPaneRenderReportConsumers(consumers) => {
+                screen.pane_render_report_consumers = consumers;
+            },
+            ScreenInstruction::PaneRenderReportHandled => {
+                screen.pane_render_report_in_flight = false;
+                screen.flush_pane_render_report();
             },
             ScreenInstruction::ClearHintTextCache => {
                 for tab in screen.tabs.values_mut() {

@@ -21586,3 +21586,152 @@ pub fn the_queues_section_covers_the_screen_and_the_threads_it_sends_to() {
     assert_eq!(names.first(), Some(&"screen"));
     assert!(names.contains(&"plugin"), "{names:?}");
 }
+
+// --- the coalesced pane render report ---------------------------------------
+//
+// `to_plugin` is unbounded and the report is a full copy of every rendered
+// pane's viewport per client, built on every pass. These tests pin the two
+// things that keep it bounded: at most one report is queued, and nothing is
+// built (or recorded) while nobody consumes it.
+
+fn install_plugin_report_capture(
+    screen: &mut Screen,
+) -> Receiver<(PluginInstruction, ErrorContext)> {
+    let (to_plugin, plugin_receiver): ChannelWithContext<PluginInstruction> = channels::unbounded();
+    screen.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
+    plugin_receiver
+}
+
+fn drain_pane_render_reports(
+    plugin_receiver: &Receiver<(PluginInstruction, ErrorContext)>,
+) -> Vec<zellij_utils::data::PaneRenderReport> {
+    let mut reports = vec![];
+    while let Ok((instruction, _)) = plugin_receiver.try_recv() {
+        if let PluginInstruction::PaneRenderReport(report) = instruction {
+            reports.push(report);
+        }
+    }
+    reports
+}
+
+#[test]
+fn five_passes_without_a_plugin_drain_queue_at_most_one_pane_render_report() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, _tty_stdin_bytes, _server_receiver) =
+        create_new_screen_with_capture(size, true, true, true, true);
+    new_tab(&mut screen, 1, 0);
+    let plugin_receiver = install_plugin_report_capture(&mut screen);
+
+    for _ in 0..5 {
+        screen.render_to_clients().expect("TEST");
+    }
+
+    let reports = drain_pane_render_reports(&plugin_receiver);
+    assert_eq!(
+        reports.len(),
+        1,
+        "one report in flight, everything after it coalesced into one pending"
+    );
+    assert!(
+        reports[0]
+            .all_pane_contents
+            .values()
+            .any(|panes| !panes.is_empty()),
+        "the report that was sent carries the panes"
+    );
+}
+
+#[test]
+fn a_handled_report_releases_the_coalesced_one() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, _tty_stdin_bytes, _server_receiver) =
+        create_new_screen_with_capture(size, true, true, true, true);
+    new_tab(&mut screen, 1, 0);
+    let plugin_receiver = install_plugin_report_capture(&mut screen);
+
+    screen.render_to_clients().expect("TEST");
+    emit_bytes_from_pane(&mut screen, 1, 1, b"change".to_vec());
+    screen.render_to_clients().expect("TEST");
+    assert_eq!(
+        drain_pane_render_reports(&plugin_receiver).len(),
+        1,
+        "the second pass only adds to the pending report"
+    );
+
+    // The plugin thread finished with the first report and said so.
+    screen.pane_render_report_in_flight = false;
+    screen.flush_pane_render_report();
+
+    let reports = drain_pane_render_reports(&plugin_receiver);
+    assert_eq!(
+        reports.len(),
+        1,
+        "the pending report is flushed as soon as the consumer is free"
+    );
+    assert!(
+        reports[0]
+            .all_pane_contents
+            .values()
+            .any(|panes| panes.contains_key(&zellij_utils::data::PaneId::Terminal(1))),
+        "the flushed report carries what the deferred pass materialized"
+    );
+}
+
+#[test]
+fn nothing_is_built_or_recorded_while_nothing_consumes_the_report() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, _tty_stdin_bytes, _server_receiver) =
+        create_new_screen_with_capture(size, true, true, true, true);
+    new_tab(&mut screen, 1, 0);
+    let plugin_receiver = install_plugin_report_capture(&mut screen);
+
+    screen.pane_render_report_consumers = false;
+    screen.render_to_clients().expect("TEST");
+    assert!(
+        drain_pane_render_reports(&plugin_receiver).is_empty(),
+        "no consumer, no report"
+    );
+    assert!(
+        screen.pane_contents_records.is_empty(),
+        "nothing was delivered, so nothing may be recorded as delivered"
+    );
+
+    // A subscriber appears: the next pass has to catch it up completely.
+    screen.pane_render_report_consumers = true;
+    screen.render_to_clients().expect("TEST");
+    let reports = drain_pane_render_reports(&plugin_receiver);
+    assert_eq!(reports.len(), 1, "the report flows again");
+    assert!(
+        reports[0]
+            .all_pane_contents
+            .values()
+            .any(|panes| panes.contains_key(&zellij_utils::data::PaneId::Terminal(1))),
+        "the first delivered report carries every pane, not just the changed ones"
+    );
+}
+
+#[test]
+fn a_closed_pane_leaves_no_pane_contents_record() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, _tty_stdin_bytes, _server_receiver) =
+        create_new_screen_with_capture(size, true, true, true, true);
+    new_tab(&mut screen, 1, 0);
+    let _plugin_receiver = install_plugin_report_capture(&mut screen);
+
+    screen.render_to_clients().expect("TEST");
+    assert!(
+        screen
+            .pane_contents_records
+            .contains_key(&(1, zellij_utils::data::PaneId::Terminal(1))),
+        "the delivered pane is recorded"
+    );
+
+    screen.notify_pane_closed_to_subscribers(zellij_utils::data::PaneId::Terminal(1));
+    assert!(
+        screen
+            .pane_contents_records
+            .keys()
+            .all(|(_, pane_id)| pane_id != &zellij_utils::data::PaneId::Terminal(1)),
+        "a closed pane's record is pruned"
+    );
+}

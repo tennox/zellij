@@ -548,9 +548,9 @@ pub(crate) struct Tab {
     terminal_emulator_colors: Rc<RefCell<Palette>>,
     terminal_emulator_color_codes: Rc<RefCell<HashMap<usize, String>>>,
     pids_waiting_resize: HashSet<u32>, // u32 is the terminal_id
-    cursor_positions_and_shape: HashMap<ClientId, (usize, usize, String)>, // (x_position,
-    // y_position,
-    // cursor_shape_csi)
+    cursor_positions_and_shape: HashMap<ClientId, CursorRenderState>, // what was last written to
+    // the client's host
+    // terminal
     is_pending: bool, // a pending tab is one that is still being loaded or otherwise waiting
     pending_instructions: Vec<BufferedTabInstruction>, // instructions that came while the tab was
     // pending and need to be re-applied
@@ -1236,6 +1236,31 @@ pub trait Pane {
     fn mirror_change_counter(&self) -> u64 {
         0
     }
+    /// How many times this pane's rendered contents (viewport, selection,
+    /// cursor) have changed. The pane render report only materializes a pane
+    /// whose counter moved since the last report that was delivered for it.
+    ///
+    /// Defaults to `PANE_CONTENTS_ALWAYS_CHANGED`: a pane type that cannot tell
+    /// what changed is reported on every pass, which is exactly what every pane
+    /// did before the report became a delta.
+    fn contents_change_counter(&self, _client_id: Option<ClientId>) -> u64 {
+        PANE_CONTENTS_ALWAYS_CHANGED
+    }
+}
+
+/// A `Pane` whose `contents_change_counter` returns this is materialized on
+/// every pass: no recorded counter can equal it.
+pub const PANE_CONTENTS_ALWAYS_CHANGED: u64 = u64::MAX;
+
+/// What was last written to a client's host terminal for the cursor: not only
+/// where it is, but whether it was left visible. Without the visibility a
+/// hide\u2192show flip at an unchanged position would emit no `\e[?25h`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorRenderState {
+    pub x: usize,
+    pub y: usize,
+    pub shape: String,
+    pub visible: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3135,6 +3160,10 @@ impl Tab {
         self.last_mouse_activity_time.remove(&client_id);
         self.pane_drawings.remove(&client_id);
         self.mouse_click_tracker.remove(&client_id);
+        // Client ids are monotonic, so a stale row cannot make a re-attaching
+        // client skip its cursor instruction - but a session that attaches and
+        // detaches for days would keep one row per client forever.
+        self.cursor_positions_and_shape.remove(&client_id);
         if is_connected_to_this_tab || was_dimmed {
             self.set_client_dimmed(client_id, false);
             self.set_force_render();
@@ -6239,7 +6268,14 @@ impl Tab {
                 .with_context(err_context)?;
         }
 
-        self.render_cursor(output, client_id_override.is_none());
+        // The watcher phase renders with a client override: its `Output` is not
+        // the one a client's cursor state belongs to, so it neither reads a
+        // live-view cursor from it nor records what it wrote.
+        self.render_cursor(
+            output,
+            client_id_override.is_none(),
+            client_id_override.is_none(),
+        );
         if output.has_rendered_assets() {
             self.hide_cursor_and_clear_display_as_needed(output);
         }
@@ -6289,7 +6325,53 @@ impl Tab {
             self.should_clear_display_before_rendering = false;
         }
     }
-    fn render_cursor(&mut self, output: &mut Output, use_live_view_cursor: bool) {
+    /// Write the cursor instructions for `client_id` when this pass may have
+    /// disturbed the host cursor - and remember what was written.
+    ///
+    /// A pass disturbs the host cursor when it drew something
+    /// (`has_rendered_assets`), when a pane wrote raw VTE for this client (which
+    /// moves the cursor itself and is deliberately not counted as an asset), or
+    /// when the cursor state we want differs from the one we last wrote.
+    fn reassert_cursor(
+        &mut self,
+        output: &mut Output,
+        client_id: ClientId,
+        desired_state: CursorRenderState,
+        record_state: bool,
+        write_instructions: impl FnOnce(&mut Output, ClientId),
+    ) {
+        let pass_moved_the_host_cursor =
+            output.has_rendered_assets() || output.host_cursor_may_have_moved(client_id);
+        let already_on_screen = self
+            .cursor_positions_and_shape
+            .get(&client_id)
+            .map(|recorded_state| recorded_state == &desired_state)
+            .unwrap_or(false);
+        if !pass_moved_the_host_cursor && already_on_screen {
+            return;
+        }
+        write_instructions(output, client_id);
+        if record_state {
+            self.cursor_positions_and_shape
+                .insert(client_id, desired_state);
+        }
+    }
+    /// Re-assert the host terminal's cursor for `client_id` - but only when the
+    /// pass could have disturbed it.
+    ///
+    /// These instructions were written unconditionally (#4951). The host cursor
+    /// is positioned after the frame is drawn, and every full-screen application
+    /// that keeps its cursor hidden (pi, vim, less, htop, a plugin pane) was
+    /// re-told where its cursor is on every pass. That makes `Output::is_dirty()`
+    /// permanently true for any client showing a TUI, so every pass pays the
+    /// serialize walk and pushes ~20 bytes at a client whose screen did not
+    /// change - for as long as something keeps asking for passes.
+    fn render_cursor(
+        &mut self,
+        output: &mut Output,
+        use_live_view_cursor: bool,
+        record_state: bool,
+    ) {
         let connected_clients: Vec<ClientId> =
             { self.connected_clients.borrow().iter().copied().collect() };
         for client_id in connected_clients {
@@ -6300,7 +6382,20 @@ impl Tab {
             };
             if self.has_focused_popup_for_client(client_id) && live_view_cursor.is_none() {
                 output.set_client_cursor(client_id, 0, 0, false, "");
-                output.add_post_vte_instruction_to_client(client_id, "\u{1b}[?25l");
+                self.reassert_cursor(
+                    output,
+                    client_id,
+                    CursorRenderState {
+                        x: 0,
+                        y: 0,
+                        shape: String::new(),
+                        visible: false,
+                    },
+                    record_state,
+                    |output, client_id| {
+                        output.add_post_vte_instruction_to_client(client_id, "\u{1b}[?25l");
+                    },
+                );
                 continue;
             }
             let cursor_position = match live_view_cursor.as_ref() {
@@ -6353,15 +6448,6 @@ impl Tab {
                                 .map(|ap| ap.cursor_shape_csi())
                                 .unwrap_or_default(),
                         };
-                        let cursor_changed_position_or_shape = self
-                            .cursor_positions_and_shape
-                            .get(&client_id)
-                            .map(|(previous_x, previous_y, previous_shape)| {
-                                previous_x != &cursor_position_x
-                                    || previous_y != &cursor_position_y
-                                    || previous_shape != &desired_cursor_shape
-                            })
-                            .unwrap_or(true);
                         output.set_client_cursor(
                             client_id,
                             cursor_position_x,
@@ -6369,35 +6455,37 @@ impl Tab {
                             true,
                             &desired_cursor_shape,
                         );
-                        if output.is_dirty() || cursor_changed_position_or_shape {
-                            let show_cursor = "\u{1b}[?25h";
-                            let goto_cursor_position = &format!(
-                                "\u{1b}[{};{}H\u{1b}[m{}",
-                                cursor_position_y + 1,
-                                cursor_position_x + 1,
-                                desired_cursor_shape
-                            ); // goto row/col
-                            output.add_post_vte_instruction_to_client(client_id, show_cursor);
-                            output.add_post_vte_instruction_to_client(
-                                client_id,
-                                goto_cursor_position,
-                            );
-                            self.cursor_positions_and_shape.insert(
-                                client_id,
-                                (cursor_position_x, cursor_position_y, desired_cursor_shape),
-                            );
-                        }
+                        let desired_state = CursorRenderState {
+                            x: cursor_position_x,
+                            y: cursor_position_y,
+                            shape: desired_cursor_shape,
+                            visible: true,
+                        };
+                        self.reassert_cursor(
+                            output,
+                            client_id,
+                            desired_state.clone(),
+                            record_state,
+                            |output, client_id| {
+                                let goto_cursor_position = &format!(
+                                    "\u{1b}[{};{}H\u{1b}[m{}",
+                                    cursor_position_y + 1,
+                                    cursor_position_x + 1,
+                                    desired_state.shape
+                                ); // goto row/col
+                                output
+                                    .add_post_vte_instruction_to_client(client_id, "\u{1b}[?25h");
+                                output.add_post_vte_instruction_to_client(
+                                    client_id,
+                                    goto_cursor_position,
+                                );
+                            },
+                        );
                     } else if not_occluded {
                         // Cursor is hidden by the app but not occluded by a floating
                         // pane. Position the host terminal cursor at the correct
                         // location (for IME) then hide it. The IME subsystem reads
                         // the cursor position regardless of visibility.
-                        let hide_cursor = "\u{1b}[?25l";
-                        let goto_cursor_position = &format!(
-                            "\u{1b}[{};{}H",
-                            cursor_position_y + 1,
-                            cursor_position_x + 1,
-                        );
                         output.set_client_cursor(
                             client_id,
                             cursor_position_x,
@@ -6405,10 +6493,31 @@ impl Tab {
                             false,
                             "",
                         );
-                        output.add_post_vte_instruction_to_client(client_id, hide_cursor);
-                        output.add_post_vte_instruction_to_client(client_id, goto_cursor_position);
+                        self.reassert_cursor(
+                            output,
+                            client_id,
+                            CursorRenderState {
+                                x: cursor_position_x,
+                                y: cursor_position_y,
+                                shape: String::new(),
+                                visible: false,
+                            },
+                            record_state,
+                            |output, client_id| {
+                                let goto_cursor_position = &format!(
+                                    "\u{1b}[{};{}H",
+                                    cursor_position_y + 1,
+                                    cursor_position_x + 1,
+                                );
+                                output
+                                    .add_post_vte_instruction_to_client(client_id, "\u{1b}[?25l");
+                                output.add_post_vte_instruction_to_client(
+                                    client_id,
+                                    goto_cursor_position,
+                                );
+                            },
+                        );
                     } else {
-                        let hide_cursor = "\u{1b}[?25l";
                         output.set_client_cursor(
                             client_id,
                             cursor_position_x,
@@ -6416,13 +6525,39 @@ impl Tab {
                             false,
                             "",
                         );
-                        output.add_post_vte_instruction_to_client(client_id, hide_cursor);
+                        self.reassert_cursor(
+                            output,
+                            client_id,
+                            CursorRenderState {
+                                x: cursor_position_x,
+                                y: cursor_position_y,
+                                shape: String::new(),
+                                visible: false,
+                            },
+                            record_state,
+                            |output, client_id| {
+                                output
+                                    .add_post_vte_instruction_to_client(client_id, "\u{1b}[?25l");
+                            },
+                        );
                     }
                 },
                 None => {
-                    let hide_cursor = "\u{1b}[?25l";
                     output.set_client_cursor(client_id, 0, 0, false, "");
-                    output.add_post_vte_instruction_to_client(client_id, hide_cursor);
+                    self.reassert_cursor(
+                        output,
+                        client_id,
+                        CursorRenderState {
+                            x: 0,
+                            y: 0,
+                            shape: String::new(),
+                            visible: false,
+                        },
+                        record_state,
+                        |output, client_id| {
+                            output.add_post_vte_instruction_to_client(client_id, "\u{1b}[?25l");
+                        },
+                    );
                 },
             }
         }

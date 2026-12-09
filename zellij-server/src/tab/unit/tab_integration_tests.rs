@@ -34,7 +34,7 @@ use zellij_utils::channels::{self, ChannelWithContext, SenderWithContext};
 
 use crate::os_input_output::AsyncReader;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use interprocess::local_socket::Stream as LocalSocketStream;
@@ -20910,5 +20910,313 @@ fn a_scrolled_pane_flushes_what_it_deferred_once_it_scrolls_back() {
             .map(|pending| pending.events.is_empty())
             .unwrap_or(true),
         "scrolling back to the bottom drains what was deferred"
+    );
+}
+
+// --- pane render report: a delta, recorded at delivery -----------------------
+//
+// The report used to carry every rendered pane's whole viewport on every pass,
+// whether or not anything changed and whether or not something consumed it.
+// Only what changed since the last delivered report is materialized now, and the
+// diff base is the record `Screen` keeps - so a pass here emulates that: the
+// records go in, and what the pass materialized is committed once the report has
+// been handed over.
+
+type PaneContentsRecords = HashMap<(ClientId, zellij_utils::data::PaneId), u64>;
+
+fn render_pass(
+    tab: &mut Tab,
+    records: &mut PaneContentsRecords,
+) -> zellij_utils::data::PaneRenderReport {
+    let mut output = Output::default();
+    output.set_pane_contents_records(std::mem::take(records));
+    tab.render(&mut output, None).unwrap();
+    *records = output.take_pane_contents_records();
+    records.extend(output.take_staged_pane_contents_records());
+    output.drain_pane_render_report()
+}
+
+fn reported_panes(
+    report: &zellij_utils::data::PaneRenderReport,
+    client_id: ClientId,
+) -> HashSet<zellij_utils::data::PaneId> {
+    report
+        .all_pane_contents
+        .get(&client_id)
+        .map(|panes| panes.keys().copied().collect())
+        .unwrap_or_default()
+}
+
+fn add_tiled_terminal_pane(tab: &mut Tab, id: u32) {
+    tab.new_pane(
+        PaneId::Terminal(id),
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::default(),
+        Some(1),
+        None,
+    )
+    .unwrap();
+}
+
+#[test]
+pub fn a_second_render_reports_no_panes() {
+    let size = Size {
+        cols: 121,
+        rows: 40,
+    };
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    add_tiled_terminal_pane(&mut tab, 2);
+    let mut records = PaneContentsRecords::new();
+
+    let first_report = render_pass(&mut tab, &mut records);
+    assert_eq!(
+        reported_panes(&first_report, 1),
+        HashSet::from([
+            zellij_utils::data::PaneId::Terminal(1),
+            zellij_utils::data::PaneId::Terminal(2)
+        ]),
+        "the first pass reports every pane"
+    );
+
+    let second_report = render_pass(&mut tab, &mut records);
+    assert!(
+        second_report.is_empty(),
+        "a pass that changed nothing must report nothing, got {:?}",
+        reported_panes(&second_report, 1)
+    );
+}
+
+#[test]
+pub fn pane_bytes_make_exactly_that_pane_reappear_in_the_report() {
+    let size = Size {
+        cols: 121,
+        rows: 40,
+    };
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    add_tiled_terminal_pane(&mut tab, 2);
+    let mut records = PaneContentsRecords::new();
+    render_pass(&mut tab, &mut records);
+
+    tab.handle_pty_bytes(2, b"hello".to_vec()).unwrap();
+
+    let second_report = render_pass(&mut tab, &mut records);
+    assert_eq!(
+        reported_panes(&second_report, 1),
+        HashSet::from([zellij_utils::data::PaneId::Terminal(2)]),
+        "only the pane that received bytes is reported"
+    );
+}
+
+#[test]
+pub fn a_plugin_pane_is_reported_per_client_that_changed() {
+    let size = Size {
+        cols: 121,
+        rows: 40,
+    };
+    let (mut tab, _plugin_receiver) = create_new_tab_with_plugin_receiver(size, ModeInfo::default());
+    tab.new_pane(
+        PaneId::Plugin(7),
+        None,
+        None,
+        false,
+        true,
+        NewPanePlacement::default(),
+        Some(1),
+        None,
+    )
+    .unwrap();
+    tab.add_client(2, None).unwrap();
+    let mut records = PaneContentsRecords::new();
+
+    let first_report = render_pass(&mut tab, &mut records);
+    for client_id in [1, 2] {
+        assert!(
+            reported_panes(&first_report, client_id)
+                .contains(&zellij_utils::data::PaneId::Plugin(7)),
+            "the first pass reports the plugin pane for client {}",
+            client_id
+        );
+    }
+
+    tab.handle_plugin_bytes(7, 1, b"only for client 1".to_vec())
+        .unwrap();
+
+    let second_report = render_pass(&mut tab, &mut records);
+    assert_eq!(
+        reported_panes(&second_report, 1),
+        HashSet::from([zellij_utils::data::PaneId::Plugin(7)]),
+        "client 1's grid changed"
+    );
+    assert!(
+        reported_panes(&second_report, 2).is_empty(),
+        "client 2's grid did not change, so it is not reported"
+    );
+}
+
+#[test]
+pub fn a_render_for_a_watcher_records_nothing_as_delivered() {
+    let size = Size {
+        cols: 121,
+        rows: 40,
+    };
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    let mut records = PaneContentsRecords::new();
+
+    // The watcher phase renders into an `Output` whose report is never delivered.
+    let mut watcher_output = Output::default();
+    watcher_output.set_pane_contents_records(std::mem::take(&mut records));
+    tab.render(&mut watcher_output, Some(1)).unwrap();
+    assert!(
+        !watcher_output.drain_pane_render_report().is_empty(),
+        "the watcher frame is built from the panes"
+    );
+    assert!(
+        watcher_output
+            .take_staged_pane_contents_records()
+            .is_empty(),
+        "a report that is never delivered must not be recorded as delivered"
+    );
+    records = watcher_output.take_pane_contents_records();
+    assert!(
+        records.is_empty(),
+        "the watcher pass recorded nothing as delivered"
+    );
+
+    let report = render_pass(&mut tab, &mut records);
+    assert_eq!(
+        reported_panes(&report, 1),
+        HashSet::from([zellij_utils::data::PaneId::Terminal(1)]),
+        "the regular pass still reports the pane"
+    );
+}
+
+// --- cursor instructions: only when the pass could have disturbed them -------
+
+fn rendered_for_client(output: &mut Output, client_id: ClientId) -> String {
+    let serialized = output.serialize().unwrap();
+    serialized
+        .get(&client_id)
+        .map(|payload| payload.ansi().to_owned())
+        .unwrap_or_default()
+}
+
+#[test]
+pub fn an_idle_second_render_of_a_cursor_hidden_pane_writes_no_cursor_instructions() {
+    let size = Size {
+        cols: 80,
+        rows: 24,
+    };
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    tab.handle_pty_bytes(1, Vec::from("\u{1b}[10;20H\u{1b}[?25l".as_bytes()))
+        .unwrap();
+
+    let mut first_output = Output::default();
+    tab.render(&mut first_output, None).unwrap();
+    let first_render = rendered_for_client(&mut first_output, 1);
+    assert!(
+        first_render.contains("\u{1b}[?25l"),
+        "the first pass tells the host to hide the cursor, got {:?}",
+        first_render
+    );
+    assert!(
+        first_render.contains("\u{1b}[11;21H"),
+        "the first pass positions the host cursor for the IME, got {:?}",
+        first_render
+    );
+
+    let mut second_output = Output::default();
+    tab.render(&mut second_output, None).unwrap();
+    let second_render = rendered_for_client(&mut second_output, 1);
+    assert!(
+        !second_render.contains("\u{1b}[?25l") && !second_render.contains("\u{1b}[11;21H"),
+        "an idle pass must not re-assert an unchanged cursor, got {:?}",
+        second_render
+    );
+}
+
+#[test]
+pub fn a_hidden_cursor_that_became_visible_at_the_same_position_is_shown() {
+    let size = Size {
+        cols: 80,
+        rows: 24,
+    };
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    tab.handle_pty_bytes(1, Vec::from("\u{1b}[10;20H\u{1b}[?25l".as_bytes()))
+        .unwrap();
+    let mut first_output = Output::default();
+    tab.render(&mut first_output, None).unwrap();
+    rendered_for_client(&mut first_output, 1);
+
+    tab.handle_pty_bytes(1, Vec::from("\u{1b}[?25h".as_bytes()))
+        .unwrap();
+
+    let mut second_output = Output::default();
+    tab.render(&mut second_output, None).unwrap();
+    let second_render = rendered_for_client(&mut second_output, 1);
+    assert!(
+        second_render.contains("\u{1b}[?25h"),
+        "the visibility flip has to reach the host terminal, got {:?}",
+        second_render
+    );
+}
+
+#[test]
+pub fn a_cursor_that_moved_without_anything_being_drawn_is_repositioned() {
+    let size = Size {
+        cols: 80,
+        rows: 24,
+    };
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    tab.handle_pty_bytes(1, Vec::from("\u{1b}[10;20H\u{1b}[?25l".as_bytes()))
+        .unwrap();
+    let mut first_output = Output::default();
+    tab.render(&mut first_output, None).unwrap();
+    rendered_for_client(&mut first_output, 1);
+
+    tab.handle_pty_bytes(1, Vec::from("\u{1b}[12;30H".as_bytes()))
+        .unwrap();
+
+    let mut second_output = Output::default();
+    tab.render(&mut second_output, None).unwrap();
+    let second_render = rendered_for_client(&mut second_output, 1);
+    assert!(
+        second_render.contains("\u{1b}[13;31H"),
+        "a CUP-only move still moves the IME cursor, got {:?}",
+        second_render
+    );
+}
+
+#[test]
+pub fn a_pass_that_only_wrote_raw_vte_still_asserts_the_cursor() {
+    let size = Size {
+        cols: 80,
+        rows: 24,
+    };
+    let mut tab = create_new_tab(size, ModeInfo::default());
+    tab.handle_pty_bytes(1, Vec::from("\u{1b}[10;20H\u{1b}[?25l".as_bytes()))
+        .unwrap();
+    let mut first_output = Output::default();
+    tab.render(&mut first_output, None).unwrap();
+    rendered_for_client(&mut first_output, 1);
+
+    // A pane's raw-VTE path writes a post-VTE instruction that parks the host
+    // cursor at the pane origin. That is not a rendered asset, so the pass looks
+    // idle - the marker is what says it is not.
+    let mut second_output = Output::default();
+    second_output.note_host_cursor_may_have_moved(std::iter::once(1));
+    tab.render(&mut second_output, None).unwrap();
+    let second_render = rendered_for_client(&mut second_output, 1);
+    assert!(
+        second_render.contains("\u{1b}[?25l"),
+        "the raw-VTE pass has to re-assert the cursor, got {:?}",
+        second_render
+    );
+    assert!(
+        second_render.contains("\u{1b}[11;21H"),
+        "the raw-VTE pass has to re-position the cursor, got {:?}",
+        second_render
     );
 }

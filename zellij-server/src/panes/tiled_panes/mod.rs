@@ -1345,34 +1345,48 @@ impl TiledPanes {
             };
         }
         let mut panes_that_failed_to_render: HashSet<PaneId> = HashSet::new();
+        // A render for a watcher (`client_id_override`) writes into an `Output`
+        // whose pane render report is never delivered: it must not record
+        // anything as delivered, or the delta report loses those panes for good.
+        let record_delivery = client_id_override.is_none();
         for (kind, pane) in self.panes.iter_mut() {
             match kind {
                 PaneId::Terminal(_) => {
-                    output.add_pane_contents(
+                    let change_counter = pane.contents_change_counter(None);
+                    output.add_pane_contents_if_changed(
                         &connected_clients,
                         pane.pid(),
-                        pane.pane_contents(None, false, None),
+                        change_counter,
+                        record_delivery,
+                        || pane.pane_contents(None, false, None),
                     );
                     if output.collect_ansi_pane_contents {
-                        output.add_pane_contents_with_ansi(
+                        output.add_pane_contents_with_ansi_if_changed(
                             &connected_clients,
                             pane.pid(),
-                            pane.pane_contents_with_ansi(None, false, None),
+                            change_counter,
+                            record_delivery,
+                            || pane.pane_contents_with_ansi(None, false, None),
                         );
                     }
                 },
                 PaneId::Plugin(_) => {
                     for client_id in &connected_clients {
-                        output.add_pane_contents(
+                        let change_counter = pane.contents_change_counter(Some(*client_id));
+                        output.add_pane_contents_if_changed(
                             &[*client_id],
                             pane.pid(),
-                            pane.pane_contents(Some(*client_id), false, None),
+                            change_counter,
+                            record_delivery,
+                            || pane.pane_contents(Some(*client_id), false, None),
                         );
                         if output.collect_ansi_pane_contents {
-                            output.add_pane_contents_with_ansi(
+                            output.add_pane_contents_with_ansi_if_changed(
                                 &[*client_id],
                                 pane.pid(),
-                                pane.pane_contents_with_ansi(Some(*client_id), false, None),
+                                change_counter,
+                                record_delivery,
+                                || pane.pane_contents_with_ansi(Some(*client_id), false, None),
                             );
                         }
                     }

@@ -1023,6 +1023,9 @@ impl Tab {
                                 raw_vte_output
                             ),
                         );
+                        // Raw VTE moves the host cursor without being a rendered
+                        // asset - the pass that wrote it is not an idle pass.
+                        output.note_host_cursor_may_have_moved(std::iter::once(*client_id));
                     }
                 }
                 if let (PaneId::Plugin(plugin_id), true) = (popup.pane.pid(), draw_live_views) {

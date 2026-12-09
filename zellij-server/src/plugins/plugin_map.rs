@@ -113,6 +113,14 @@ impl PluginMap {
             .map(|in_blocking_call| in_blocking_call.load(Ordering::SeqCst))
             .unwrap_or(false)
     }
+    /// The subscription set of every live instance, per-client and shared alike.
+    pub fn all_subscription_sets(&self) -> Vec<Arc<Mutex<Subscriptions>>> {
+        self.plugin_assets
+            .values()
+            .chain(self.shared_assets.values())
+            .map(|(_running_plugin, subscriptions, _workers)| subscriptions.clone())
+            .collect()
+    }
     pub fn shared_running_plugin(
         &self,
         instance_id: PluginId,

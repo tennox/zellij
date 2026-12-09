@@ -2098,7 +2098,7 @@ impl WasmBridge {
 
         // Remove client from cached pane render report
         if let Some(ref mut prev_report) = self.previous_pane_render_report {
-            prev_report.all_pane_contents.remove(&client_id);
+            prev_report.remove_client(client_id);
         }
 
         let instances_to_clean_up = self
@@ -2171,10 +2171,16 @@ impl WasmBridge {
             self.apply_prompt_actions(prompt_actions);
         }
         self.cached_plugin_map.clear();
+        // An instance that went away may have been the only pane render report
+        // subscriber: tell `Screen` so it stops building a report nobody reads.
+        let _ = self.senders.send_to_screen(
+            ScreenInstruction::SetPaneRenderReportConsumers(
+                self.has_pane_render_report_consumers(),
+            ),
+        );
     }
 
     fn get_changed_panes_per_client(
-        &self,
         new_contents: &HashMap<ClientId, HashMap<zellij_utils::data::PaneId, PaneContents>>,
         previous_contents: Option<
             &HashMap<ClientId, HashMap<zellij_utils::data::PaneId, PaneContents>>,
@@ -2221,7 +2227,9 @@ impl WasmBridge {
         pane_render_report: PaneRenderReport,
         shutdown_sender: Sender<()>,
     ) -> Result<()> {
-        let changed_panes_per_client = self.get_changed_panes_per_client(
+        // Diff against the last-known map *before* merging into it, so a pane whose
+        // contents did not change produces no event even though it was reported.
+        let changed_panes_per_client = Self::get_changed_panes_per_client(
             &pane_render_report.all_pane_contents,
             self.previous_pane_render_report
                 .as_ref()
@@ -2232,8 +2240,34 @@ impl WasmBridge {
             self.update_plugins(updates, shutdown_sender.clone())?;
         }
 
-        self.previous_pane_render_report = Some(pane_render_report);
+        // Merge rather than replace. A report only carries the panes that changed,
+        // so replacing would forget every pane it does not mention: the next report
+        // for such a pane would diff against nothing and read as changed, which is
+        // the plugin self-feed this map is here to stop.
+        match self.previous_pane_render_report.as_mut() {
+            Some(previous_pane_render_report) => previous_pane_render_report.merge(pane_render_report),
+            None => self.previous_pane_render_report = Some(pane_render_report),
+        }
         Ok(())
+    }
+    /// Whether any plugin instance subscribes to pane render reports. `Screen`
+    /// builds the report only when one does.
+    pub fn has_pane_render_report_consumers(&self) -> bool {
+        let plugin_map = self.plugin_map.lock().unwrap();
+        plugin_map.all_subscription_sets().into_iter().any(|subscriptions| {
+            subscriptions
+                .lock()
+                .unwrap()
+                .contains(&EventType::PaneRenderReport)
+        })
+    }
+    /// Forget a closed pane's last-known contents. Pane ids are not reused in a
+    /// session, so this is about a session that opens and closes panes for days,
+    /// not about correctness.
+    pub fn prune_pane_render_report(&mut self, pane_id: zellij_utils::data::PaneId) {
+        if let Some(previous_pane_render_report) = self.previous_pane_render_report.as_mut() {
+            previous_pane_render_report.remove_pane(pane_id);
+        }
     }
 
     pub fn notify_screen_of_background_plugin_subscriptions(
@@ -4547,6 +4581,10 @@ pub(crate) fn is_hover(event: &Event) -> bool {
 #[cfg(test)]
 #[path = "unit/hover_merge_tests.rs"]
 mod hover_merge_tests;
+
+#[cfg(test)]
+#[path = "unit/pane_render_report_tests.rs"]
+mod pane_render_report_tests;
 
 #[cfg(test)]
 #[path = "unit/startup_tests.rs"]
