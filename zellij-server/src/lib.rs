@@ -1611,6 +1611,45 @@ macro_rules! remove_watcher {
     };
 }
 
+/// A render delivery failed, so the router has already dropped the client.
+///
+/// `Screen` does not hear about that on this path (unlike `ClientExit`), so the
+/// client stays in `connected_clients` and `active_tab_ids`: it is rendered for,
+/// keeps its tab's output non-empty, and reports itself as "attached to tab N"
+/// forever. Tell `Screen` the same thing the exit path does, then drop it.
+fn remove_client_after_failed_render(
+    client_id: ClientId,
+    error: anyhow::Error,
+    os_input: &mut Box<dyn ServerOsApi>,
+    session_state: &Arc<RwLock<SessionState>>,
+    session_data: &Arc<RwLock<Option<SessionMetaData>>>,
+) {
+    let context = match error.downcast_ref::<ZellijError>() {
+        Some(ZellijError::ClientTooSlow { .. }) => {
+            format!(
+                "client {} is processing server messages too slow",
+                client_id
+            )
+        },
+        _ => format!("failed to route server message to client {}", client_id),
+    };
+    log::warn!(
+        "dropping client {} after a failed render delivery ({})",
+        client_id,
+        context
+    );
+    Err::<(), _>(error).context(context).non_fatal();
+    if let Some(session_data) = session_data.write().unwrap().as_ref() {
+        let _ = session_data
+            .senders
+            .send_to_screen(ScreenInstruction::RemoveClient(client_id));
+        let _ = session_data
+            .senders
+            .send_to_plugin(PluginInstruction::RemoveClient(client_id));
+    }
+    remove_client_and_flush_forwards(client_id, os_input, session_state, session_data);
+}
+
 macro_rules! send_to_client {
     ($client_id:expr, $os_input:expr, $msg:expr, $session_state:expr, $session_data:expr) => {
         let send_to_client_res = $os_input.send_to_client($client_id, $msg);
@@ -4815,7 +4854,17 @@ pub fn start_server_impl(
                             RenderPayload::Ansi(content) => ServerToClientMsg::Render { content },
                             RenderPayload::Frame(frame) => ServerToClientMsg::RenderFrame { frame },
                         };
-                        send_to_client!(client_id, os_input, msg, session_state, session_data);
+                        // Not `send_to_client!`: that one drops the client
+                        // router-side and leaves `Screen` rendering for it.
+                        if let Err(e) = os_input.send_to_client(client_id, msg) {
+                            remove_client_after_failed_render(
+                                client_id,
+                                e,
+                                &mut os_input,
+                                &session_state,
+                                &session_data,
+                            );
+                        }
                     }
                 } else {
                     // Session is exiting - disconnect all regular clients
