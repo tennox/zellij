@@ -7,25 +7,41 @@ pub use super::generated_api::api::{
         RenderRequest as ProtobufRenderRequest, Slot as ProtobufSlot, SlotKind as ProtobufSlotKind,
     },
 };
-use crate::data::{EventContext, RenderResponse, Slot, SlotKind};
+use crate::data::{EventContext, PaneId, RenderResponse, Slot, SlotKind};
 
 use std::collections::BTreeMap;
 use std::convert::TryFrom;
 
 impl From<EventContext> for ProtobufEventContext {
     fn from(context: EventContext) -> Self {
+        let caller_pane = context.caller_pane_id.map(|caller_pane_id| match caller_pane_id {
+            PaneId::Terminal(terminal_id) => super::generated_api::api::shared_plugin::event_context::CallerPane::CallerTerminalPaneId(terminal_id),
+            PaneId::Plugin(plugin_id) => super::generated_api::api::shared_plugin::event_context::CallerPane::CallerPluginPaneId(plugin_id),
+        });
         ProtobufEventContext {
             slot_id: context.slot_id,
             client_id: context.client_id,
+            caller_pane,
+            caller_tab_id: context.caller_tab_id.map(|caller_tab_id| caller_tab_id as u32),
         }
     }
 }
 
 impl From<ProtobufEventContext> for EventContext {
     fn from(context: ProtobufEventContext) -> Self {
+        let caller_pane_id = context.caller_pane.map(|caller_pane| match caller_pane {
+            super::generated_api::api::shared_plugin::event_context::CallerPane::CallerTerminalPaneId(terminal_id) => {
+                PaneId::Terminal(terminal_id)
+            },
+            super::generated_api::api::shared_plugin::event_context::CallerPane::CallerPluginPaneId(plugin_id) => {
+                PaneId::Plugin(plugin_id)
+            },
+        });
         EventContext {
             slot_id: context.slot_id,
             client_id: context.client_id,
+            caller_pane_id,
+            caller_tab_id: context.caller_tab_id.map(|caller_tab_id| caller_tab_id as usize),
         }
     }
 }
@@ -106,6 +122,47 @@ impl From<ProtobufRenderRequest> for RenderResponse {
             },
             Ok(ProtobufRenderKind::Slots) => RenderResponse::Slots(request.slot_ids),
             _ => RenderResponse::Nothing,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_context_caller_identity_roundtrip() {
+        let all_flavors = vec![
+            EventContext::default(),
+            EventContext {
+                slot_id: Some(15),
+                client_id: Some(1),
+                ..Default::default()
+            },
+            EventContext {
+                caller_pane_id: Some(PaneId::Terminal(22)),
+                caller_tab_id: Some(3),
+                ..Default::default()
+            },
+            EventContext {
+                caller_pane_id: Some(PaneId::Plugin(7)),
+                ..Default::default()
+            },
+            EventContext {
+                slot_id: Some(2),
+                client_id: Some(5),
+                caller_pane_id: Some(PaneId::Plugin(9)),
+                caller_tab_id: Some(11),
+            },
+        ];
+        for context in all_flavors {
+            let encoded: ProtobufEventContext = context.into();
+            let mut encoded_bytes = Vec::new();
+            use prost::Message;
+            encoded.encode(&mut encoded_bytes).unwrap();
+            let decoded = ProtobufEventContext::decode(encoded_bytes.as_slice()).unwrap();
+            let restored: EventContext = decoded.into();
+            assert_eq!(restored, context);
         }
     }
 }

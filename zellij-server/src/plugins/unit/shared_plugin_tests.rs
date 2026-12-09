@@ -78,6 +78,7 @@ struct ScreenLog {
     cache_path: PathBuf,
     renders: Renders,
     render_log: Vec<(PluginId, ClientId, String)>,
+    pub new_tab_instructions: Vec<ScreenInstruction>,
     collapsed: HashSet<PaneId>,
     granted: Vec<PluginId>,
 }
@@ -94,6 +95,7 @@ impl ScreenLog {
             cache_path,
             renders: HashMap::new(),
             render_log: vec![],
+            new_tab_instructions: vec![],
             collapsed: HashSet::new(),
             granted: vec![],
         }
@@ -103,6 +105,9 @@ impl ScreenLog {
             return;
         };
         match instruction {
+            instruction @ ScreenInstruction::NewTab(..) => {
+                self.new_tab_instructions.push(instruction);
+            },
             ScreenInstruction::PluginBytes(assets) => {
                 for asset in assets {
                     if asset.bytes.is_empty() {
@@ -463,6 +468,8 @@ pub fn shared_plugin_slot_commands_are_checked() {
         cli_client_id: client_id,
         plugin_and_client_id: Some((slot_id, client_id)),
         notification_end: None,
+        caller_pane_id: None,
+        caller_tab_id: None,
     });
     screen.wait_until("slot command results rendered", |renders| {
         field(&renders[&(slot_id, client_id)], "self_commands").contains("Err")
@@ -545,6 +552,8 @@ pub fn shared_plugin_collapses_a_slot_by_id() {
         cli_client_id: client_id,
         plugin_and_client_id: Some((slots[0], client_id)),
         notification_end: None,
+        caller_pane_id: None,
+        caller_tab_id: None,
     });
     screen.wait_until("slot command results rendered", |renders| {
         field(&renders[&(slots[0], client_id)], "self_commands").contains("Err")
@@ -608,6 +617,178 @@ pub fn legacy_plugin_keeps_one_instance_per_client() {
     assert!(screen.renders[&(plugin_id, 1)].starts_with("Rows: "));
 }
 
+#[test]
+#[ignore]
+pub fn state_mutating_pipe_render_deferred_until_slot_gains_geometry() {
+    // a render requested for a pane slot that has no geometry yet (e.g. a pane that
+    // was just added but not laid out) must not be dropped - it is queued and flushed
+    // once the slot gains geometry through a resize
+    let (sender, mut screen, teardown, _temp_folder) = start();
+    let client_id = 1;
+    let _ = sender.send(PluginInstruction::AddClient(client_id));
+    load(&sender, shared_fixture(&[("label", "a")]), 0, client_id);
+    screen.wait_until("slot rendered", |renders| {
+        slots_of_client(renders, client_id).len() == 1
+    });
+    let slot_id = slots_of_client(&screen.renders, client_id)[0];
+    // erase the slot's geometry, simulating a laid-out pane losing its layout
+    let _ = sender.send(PluginInstruction::Resize(slot_id, 0, 0));
+    screen.settle(Duration::from_millis(300));
+    let renders_while_ungeometried = screen.render_log.len();
+    // a state-mutating pipe whose handler requests a render (RenderResponse::All) - the
+    // render gets deferred while the slot has no geometry
+    let _ = sender.send(PluginInstruction::KeybindPipe {
+        name: "selectable_slot".to_owned(),
+        payload: None,
+        plugin: None,
+        args: None,
+        configuration: None,
+        floating: None,
+        pane_id_to_replace: None,
+        pane_title: None,
+        cwd: None,
+        skip_cache: false,
+        cli_client_id: client_id,
+        plugin_and_client_id: Some((slot_id, client_id)),
+        notification_end: None,
+        caller_pane_id: Some(crate::panes::PaneId::Terminal(7)),
+        caller_tab_id: Some(3),
+    });
+    screen.settle(Duration::from_millis(300));
+    assert_eq!(
+        screen.render_log.len(),
+        renders_while_ungeometried,
+        "pipe render should be deferred while the slot has no geometry, but it rendered: {:?}",
+        screen.render_log
+    );
+    // give the slot geometry again - the deferred render must be flushed without any
+    // further request from the plugin
+    let _ = sender.send(PluginInstruction::Resize(slot_id, 20, 5));
+    screen.wait_until("deferred render flushed after resize", |renders| {
+        renders
+            .get(&(slot_id, client_id))
+            .map(|rendered| {
+                field(rendered, "rows") == "5"
+                    && field(rendered, "cols") == "20"
+                    && field(rendered, "self_commands").contains("does not belong")
+            })
+            .unwrap_or(false)
+    });
+    teardown();
+}
+
+#[test]
+#[ignore]
+pub fn open_command_pane_in_new_tab_unfocused_is_routed_unfocused() {
+    let (sender, mut screen, teardown, _temp_folder) = start();
+    let client_id = 1;
+    let _ = sender.send(PluginInstruction::AddClient(client_id));
+    load(&sender, shared_fixture(&[("label", "a")]), 0, client_id);
+    screen.wait_until("slot rendered", |renders| {
+        slots_of_client(renders, client_id).len() == 1
+    });
+    // the shim requires PermissionType::RunCommands - grant it up front (the screen mock
+    // only answers permission requests that are already in flight)
+    let _ = sender.send(PluginInstruction::PermissionRequestResult(
+        0,
+        Some(client_id),
+        vec![zellij_utils::data::PermissionType::RunCommands],
+        zellij_utils::data::PermissionStatus::Granted,
+        None,
+    ));
+    let _ = sender.send(PluginInstruction::KeybindPipe {
+        name: "open_command_pane_in_new_tab_unfocused".to_owned(),
+        payload: None,
+        plugin: None,
+        args: None,
+        configuration: None,
+        floating: None,
+        pane_id_to_replace: None,
+        pane_title: None,
+        cwd: None,
+        skip_cache: false,
+        cli_client_id: client_id,
+        plugin_and_client_id: None,
+        notification_end: None,
+        caller_pane_id: None,
+        caller_tab_id: None,
+    });
+    // the plugin renders its state (including the opened-tab record) after the shim
+    // call - the shim call routed a NewTab action while the mock screen recorded it
+    screen.wait_until("plugin recorded the opened tab", |renders| {
+        renders
+            .values()
+            .any(|rendered| rendered.contains("opened_unfocused:[\"entering") || rendered.contains("tab_id:"))
+    });
+    let new_tab_instructions = std::mem::take(&mut screen.new_tab_instructions);
+    assert_eq!(
+        new_tab_instructions.len(),
+        1,
+        "expected exactly one NewTab instruction: {:?}",
+        new_tab_instructions
+    );
+    match &new_tab_instructions[0] {
+        ScreenInstruction::NewTab(
+            _cwd,
+            _shell,
+            _tab_layout,
+            _floating_panes_layout,
+            _tab_name,
+            _swaps,
+            _initial_panes,
+            _block_on_first_terminal,
+            should_change_focus_to_new_tab,
+            _client_id_and_is_web_client,
+            _completion_tx,
+        ) => {
+            assert_eq!(
+                *should_change_focus_to_new_tab, false,
+                "the unfocused twin must open the new tab without changing focus"
+            );
+        },
+        other => panic!("expected a NewTab instruction, got {:?}", other),
+    }
+    teardown();
+}
+
+/// A broadcast (non-directed) keybind pipe must reach shared plugin instances: the
+/// tree-sidebar depends on `zellij pipe` style broadcasts for its own commands.
+#[test]
+#[ignore]
+pub fn keybind_pipe_broadcast_reaches_shared_plugin() {
+    let (sender, mut screen, teardown, _temp_folder) = start();
+    let client_id = 1;
+    let _ = sender.send(PluginInstruction::AddClient(client_id));
+    load(&sender, shared_fixture(&[("label", "probe")]), 0, client_id);
+    screen.wait_until("slot rendered", |renders| {
+        slots_of_client(renders, client_id).len() == 1
+    });
+    let _ = sender.send(PluginInstruction::KeybindPipe {
+        name: "selectable_slot".to_owned(),
+        payload: None,
+        plugin: None,
+        args: None,
+        configuration: None,
+        floating: None,
+        pane_id_to_replace: None,
+        pane_title: None,
+        cwd: None,
+        skip_cache: false,
+        cli_client_id: client_id,
+        plugin_and_client_id: None, // broadcast
+        notification_end: None,
+        caller_pane_id: None,
+        caller_tab_id: None,
+    });
+    screen.wait_until("broadcast pipe delivered", |renders| {
+        renders
+            .values()
+            .any(|rendered| rendered.contains("does not belong"))
+    });
+    teardown();
+}
+
+
 fn settings_entries_observer() -> RunPluginOrAlias {
     let mut configuration = BTreeMap::new();
     configuration.insert("subscribe_settings_entries".to_owned(), "true".to_owned());
@@ -648,6 +829,8 @@ fn pipe_to_slot(
         cli_client_id: client_id,
         plugin_and_client_id: Some((slot_id, client_id)),
         notification_end: None,
+        caller_pane_id: None,
+        caller_tab_id: None,
     });
 }
 

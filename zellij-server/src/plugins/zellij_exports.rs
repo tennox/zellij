@@ -113,6 +113,7 @@ use zellij_utils::{
             ProtobufOpenTerminalPaneInPlaceOfPaneIdResponse, ProtobufOpenTerminalResponse,
             ProtobufParseLayoutResponse, ProtobufPluginCommand, ProtobufReadConfigResponse,
             ProtobufRenameLayoutResponse, ProtobufSaveLayoutResponse, ProtobufSaveSessionResponse,
+            ProtobufSetSplitSizeResponse,
             ProtobufShowFloatingPanesResponse, ProtobufSlotCommandResponse,
             ProtobufWriteThemeFileResponse,
         },
@@ -1372,6 +1373,9 @@ fn host_run_plugin_command(mut caller: Caller<'_, PluginEnv>) {
                     PluginCommand::ResizePaneIdWithDirection(resize, pane_id) => {
                         resize_pane_with_id(env, resize, pane_id.into())
                     },
+                    PluginCommand::SetSplitSize(pane_id, split_size) => {
+                        set_split_size(env, pane_id.into(), split_size)
+                    },
                     PluginCommand::EditScrollbackForPaneWithId(pane_id) => {
                         edit_scrollback_for_pane_with_id(env, pane_id.into())
                     },
@@ -1609,6 +1613,9 @@ fn host_run_plugin_command(mut caller: Caller<'_, PluginEnv>) {
                     PluginCommand::OpenCommandPaneInNewTab(command_to_run, context) => {
                         open_command_pane_in_new_tab(env, command_to_run, context);
                     },
+                    PluginCommand::OpenCommandPaneInNewTabUnfocused(command_to_run, context) => {
+                        open_command_pane_in_new_tab_unfocused(env, command_to_run, context);
+                    },
                     PluginCommand::OpenPluginPaneInNewTab {
                         plugin_url,
                         configuration,
@@ -1802,6 +1809,14 @@ fn subscribe(env: &PluginEnv, event_list: HashSet<EventType>) -> Result<()> {
                 },
             ));
     }
+    if event_list.contains(&EventType::PaneRenderReport) {
+        // Subscribing makes the pane render report worth building. Told from here
+        // rather than recomputed on every pass: `Screen` would have to walk every
+        // plugin instance's subscription set to answer it.
+        let _ = env
+            .senders
+            .send_to_plugin(PluginInstruction::PaneRenderReportSubscriptionsChanged);
+    }
     env.senders
         .send_to_plugin(PluginInstruction::PluginSubscribedToEvents(
             env.plugin_id,
@@ -1882,6 +1897,11 @@ fn unsubscribe(env: &PluginEnv, event_list: HashSet<EventType>) -> Result<()> {
                     plugin_id: env.plugin_id,
                 },
             ));
+    }
+    if event_list.contains(&EventType::PaneRenderReport) {
+        let _ = env
+            .senders
+            .send_to_plugin(PluginInstruction::PaneRenderReportSubscriptionsChanged);
     }
     Ok(())
 }
@@ -2117,6 +2137,63 @@ fn open_command_pane_in_new_tab(
         ProtobufOpenPaneInNewTabResponse::from(OpenPaneInNewTabResponse { tab_id, pane_id });
     wasi_write_object(env, &response.encode_to_vec())
         .with_context(|| format!("failed to write open_command_pane_in_new_tab response"))
+        .non_fatal();
+}
+
+fn open_command_pane_in_new_tab_unfocused(
+    env: &PluginEnv,
+    command_to_run: CommandToRun,
+    context: BTreeMap<String, String>,
+) {
+    let command = command_to_run.path;
+    let cwd = command_to_run
+        .cwd
+        .map(|cwd| translate_plugin_path(env, cwd))
+        .or_else(|| Some(env.plugin_cwd.clone()));
+    let args = command_to_run.args;
+    let hold_on_close = true;
+    let hold_on_start = false;
+    let run_command_action = RunCommandAction {
+        command,
+        args,
+        cwd,
+        direction: None,
+        hold_on_close,
+        hold_on_start,
+        originating_plugin: Some(OriginatingPlugin::new(
+            env.plugin_id,
+            acting_client(env),
+            context,
+        )),
+        use_terminal_title: false,
+        notify: false,
+    };
+    let initial_panes = Some(vec![CommandOrPlugin::Command(run_command_action)]);
+    let action = Action::NewTab {
+        tiled_layout: None,
+        floating_layouts: vec![],
+        swap_tiled_layouts: None,
+        swap_floating_layouts: None,
+        tab_name: None,
+        should_change_focus_to_new_tab: false,
+        cwd: None,
+        initial_panes,
+        first_pane_unblock_condition: None,
+    };
+    let error_msg = || format!("Failed to open unfocused command pane in new tab");
+    let result = apply_action!(action, error_msg, env);
+
+    let tab_id = result.as_ref().and_then(|r| r.affected_tab_id);
+    let pane_id = result
+        .as_ref()
+        .and_then(|r| r.affected_pane_id)
+        .map(|p| p.into());
+    let response =
+        ProtobufOpenPaneInNewTabResponse::from(OpenPaneInNewTabResponse { tab_id, pane_id });
+    wasi_write_object(env, &response.encode_to_vec())
+        .with_context(|| {
+            format!("failed to write open_command_pane_in_new_tab_unfocused response")
+        })
         .non_fatal();
 }
 
@@ -5587,6 +5664,39 @@ fn resize_pane_with_id(env: &PluginEnv, resize: ResizeStrategy, pane_id: PaneId)
         .send_to_screen(ScreenInstruction::ResizePaneWithId(resize, pane_id));
 }
 
+fn set_split_size(env: &PluginEnv, pane_id: PaneId, split_size: usize) {
+    use crossbeam::channel::{unbounded, RecvTimeoutError};
+    use std::time::Duration;
+
+    let (response_sender, response_receiver) = unbounded();
+    let err_context = || "failed to write set_split_size response";
+    if let Err(e) = env
+        .senders
+        .send_to_screen(ScreenInstruction::SetPaneSplitSize {
+            pane_id,
+            split_size,
+            response_channel: response_sender,
+        })
+    {
+        log::error!("Failed to send SetPaneSplitSize to screen: {:?}", e);
+    }
+    let result = match response_receiver.recv_timeout(Duration::from_secs(1)) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => {
+            Err("timed out waiting for the split size to be set".to_owned())
+        },
+        Err(RecvTimeoutError::Disconnected) => {
+            Err("channel to the split size handler disconnected".to_owned())
+        },
+    };
+    let response = ProtobufSetSplitSizeResponse {
+        error: result.err(),
+    };
+    wasi_write_object(env, &response.encode_to_vec())
+        .with_context(err_context)
+        .non_fatal();
+}
+
 fn edit_scrollback_for_pane_with_id(env: &PluginEnv, pane_id: PaneId) {
     let _ = env
         .senders
@@ -7148,6 +7258,7 @@ fn required_permission(command: &PluginCommand) -> Option<PermissionType> {
         | PluginCommand::HidePaneWithId(..)
         | PluginCommand::RerunCommandPane(..)
         | PluginCommand::ResizePaneIdWithDirection(..)
+        | PluginCommand::SetSplitSize(..)
         | PluginCommand::CloseTabWithIndex(..)
         | PluginCommand::BreakPanesToNewTab(..)
         | PluginCommand::BreakPanesToTabWithIndex(..)
@@ -7259,7 +7370,8 @@ fn required_permission(command: &PluginCommand) -> Option<PermissionType> {
             PermissionType::ReadSessionEnvironmentVariables
         },
         PluginCommand::RequestDiagnostics(..) => PermissionType::ReadDiagnostics,
-        PluginCommand::OpenCommandPaneInNewTab(..) => PermissionType::RunCommands,
+        PluginCommand::OpenCommandPaneInNewTab(..)
+        | PluginCommand::OpenCommandPaneInNewTabUnfocused(..) => PermissionType::RunCommands,
         PluginCommand::OpenEditorPaneInNewTab(..) => PermissionType::OpenFiles,
         _ => return None,
     };

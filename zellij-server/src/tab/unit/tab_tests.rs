@@ -20549,7 +20549,7 @@ pub fn a_pane_that_keeps_failing_to_render_is_remembered_and_others_still_render
     tab.add_floating_pane(failing, PaneId::Terminal(5), None, true, Some(1))
         .unwrap();
     tab.add_client(2, None).unwrap();
-    for _ in 0..2 {
+    for pass in 0..2 {
         let mut output = crate::output::Output::default();
         tab.render(&mut output, None).unwrap();
         assert!(tab
@@ -20557,12 +20557,16 @@ pub fn a_pane_that_keeps_failing_to_render_is_remembered_and_others_still_render
             .panes_with_logged_render_errors()
             .contains(&PaneId::Terminal(5)));
         let report = output.drain_pane_render_report();
-        for client_id in [1, 2] {
-            assert!(report
-                .all_pane_contents
-                .get(&client_id)
-                .map(|c| c.contains_key(&zellij_utils::data::PaneId::Terminal(2)))
-                .unwrap_or(false));
+        if pass == 0 {
+            // The report carries the panes that changed: the second pass, with
+            // nothing changed, reports nothing.
+            for client_id in [1, 2] {
+                assert!(report
+                    .all_pane_contents
+                    .get(&client_id)
+                    .map(|c| c.contains_key(&zellij_utils::data::PaneId::Terminal(2)))
+                    .unwrap_or(false));
+            }
         }
     }
     tab.close_pane(PaneId::Terminal(5), false, None);
@@ -21699,4 +21703,75 @@ pub fn making_a_pane_tiled_by_pane_id_hides_floating_panes_and_focuses_it() {
     assert!(tab.pane_id_is_floating(&other_floating_pane_id));
     assert!(!tab.are_floating_panes_visible());
     assert_eq!(tab.get_active_pane_id(client_id), Some(new_pane_id));
+}
+
+// --- floating panes: the same delta gate as tiled panes -----------------------
+//
+// A fullscreen floating pane (`toggle-floating-panes` over an editor) is the
+// shape where the per-pass materialization was most visible, so it has to be
+// gated exactly like the tiled panes are.
+
+fn floating_pane_render_pass(
+    tab: &mut Tab,
+    records: &mut HashMap<(ClientId, zellij_utils::data::PaneId), u64>,
+    client_id_override: Option<ClientId>,
+) -> crate::output::Output {
+    let mut output = crate::output::Output::default();
+    output.set_pane_contents_records(std::mem::take(records));
+    tab.render(&mut output, client_id_override).unwrap();
+    *records = output.take_pane_contents_records();
+    records.extend(output.take_staged_pane_contents_records());
+    output
+}
+
+#[test]
+pub fn a_second_render_reports_no_floating_panes() {
+    let mut tab = tab_with_two_floating_panes();
+    let mut records = HashMap::new();
+
+    let first_report = floating_pane_render_pass(&mut tab, &mut records, None)
+        .drain_pane_render_report();
+    for pane_id in [2, 3] {
+        assert!(
+            first_report
+                .all_pane_contents
+                .get(&1)
+                .map(|panes| panes.contains_key(&zellij_utils::data::PaneId::Terminal(pane_id)))
+                .unwrap_or(false),
+            "the first pass reports floating pane {}",
+            pane_id
+        );
+    }
+
+    let second_report = floating_pane_render_pass(&mut tab, &mut records, None)
+        .drain_pane_render_report();
+    assert!(
+        second_report.is_empty(),
+        "an unchanged pass reports no floating pane either, got {:?}",
+        second_report
+            .all_pane_contents
+            .get(&1)
+            .map(|panes| panes.keys().copied().collect::<Vec<_>>())
+    );
+}
+
+#[test]
+pub fn a_fullscreen_floating_pane_is_reported_on_the_first_pass() {
+    let mut tab = tab_with_two_floating_panes();
+    tab.floating_panes
+        .toggle_pane_fullscreen(PaneId::Terminal(3));
+    let mut records = HashMap::new();
+
+    let report = floating_pane_render_pass(&mut tab, &mut records, None)
+        .drain_pane_render_report();
+    let reported: Vec<zellij_utils::data::PaneId> = report
+        .all_pane_contents
+        .get(&1)
+        .map(|panes| panes.keys().copied().collect())
+        .unwrap_or_default();
+    assert!(
+        reported.contains(&zellij_utils::data::PaneId::Terminal(3)),
+        "the fullscreen floating pane is reported, got {:?}",
+        reported
+    );
 }

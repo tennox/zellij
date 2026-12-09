@@ -469,6 +469,15 @@ pub enum ScreenInstruction {
         tab_id: usize,
         response_channel: crossbeam::channel::Sender<Option<TabInfo>>,
     },
+    PaneTabLookup {
+        pane_id: PaneId,
+        response_channel: crossbeam::channel::Sender<Option<usize>>, // stable tab id if found
+    },
+    SetPaneSplitSize {
+        pane_id: PaneId,
+        split_size: usize,
+        response_channel: crossbeam::channel::Sender<Result<(), String>>,
+    },
     EditScrollback(ClientId, bool, Option<NotificationEnd>),
     GetPaneScrollback {
         pane_id: PaneId,
@@ -1204,6 +1213,11 @@ pub enum ScreenInstruction {
     SetLiveViewReleaseKey(Option<String>),
     DesktopNotificationResponse(Vec<u8>, ClientId),
     UpdateBackgroundPluginSubscriptions(PluginId, ClientId, HashSet<EventType>),
+    /// The plugin thread finished handling a pane render report: the next
+    /// coalesced one may be handed over.
+    PaneRenderReportHandled,
+    /// Whether any plugin instance subscribes to `EventType::PaneRenderReport`.
+    SetPaneRenderReportConsumers(bool),
     ClearHintTextCache,
     BroadcastModeUpdate(ModeInfo, Option<ClientId>), // ModeInfo, optional specific client_id (None = all clients)
     // Pane-targeting CLI variants
@@ -1344,6 +1358,8 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::GetFocusedPaneInfo { .. } => ScreenContext::GetFocusedPaneInfo,
             ScreenInstruction::GetPaneInfo { .. } => ScreenContext::GetPaneInfo,
             ScreenInstruction::GetTabInfo { .. } => ScreenContext::GetTabInfo,
+            ScreenInstruction::PaneTabLookup { .. } => ScreenContext::PaneTabLookup,
+            ScreenInstruction::SetPaneSplitSize { .. } => ScreenContext::SetPaneSplitSize,
             ScreenInstruction::EditScrollback(..) => ScreenContext::EditScrollback,
             ScreenInstruction::GetPaneScrollback { .. } => ScreenContext::GetPaneScrollback,
             ScreenInstruction::ScrollUp(..) => ScreenContext::ScrollUp,
@@ -1721,6 +1737,12 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::UpdateBackgroundPluginSubscriptions(..) => {
                 ScreenContext::UpdateBackgroundPluginSubscriptions
             },
+            ScreenInstruction::PaneRenderReportHandled => {
+                ScreenContext::PaneRenderReportHandled
+            },
+            ScreenInstruction::SetPaneRenderReportConsumers(..) => {
+                ScreenContext::SetPaneRenderReportConsumers
+            },
             ScreenInstruction::ClearHintTextCache => ScreenContext::ClearHintTextCache,
             ScreenInstruction::BroadcastModeUpdate(..) => ScreenContext::BroadcastModeUpdate,
             // Pane-targeting CLI variants
@@ -2094,6 +2116,9 @@ pub(crate) struct Screen {
     client_kitty_host_state: Rc<RefCell<HashMap<ClientId, HostKittyState>>>,
     structured_render_clients: Rc<RefCell<HashMap<ClientId, StructuredClientState>>>,
     render_waits_for_ack: bool,
+    /// Consecutive render passes that found their output dirty, per render phase
+    /// - the "render loop did not settle" diagnostic. See `DirtStreaks`.
+    dirt_streaks: DirtStreaks,
     clipboard_paste_clients: HashMap<ClientId, Option<String>>,
     pending_client_vte_instructions: HashMap<ClientId, Vec<String>>,
     terminal_emulator_colors: Rc<RefCell<Palette>>,
@@ -2176,6 +2201,27 @@ pub(crate) struct Screen {
     cached_layouts: Vec<LayoutInfo>,
     cached_layout_errors: Vec<LayoutWithError>,
     pane_render_subscribers: HashMap<ClientId, PaneRenderSubscription>,
+    /// Whether anything consumes the pane render report: a plugin instance
+    /// subscribed to `EventType::PaneRenderReport` (counted by the plugin
+    /// thread, which owns the subscription sets) or a CLI/web pane render
+    /// subscriber. When nothing does, the report - a full copy of every rendered
+    /// pane's viewport, per client - is not built at all.
+    pane_render_report_consumers: bool,
+    /// A coalesced report is on its way to the plugin thread and has not been
+    /// handled yet.
+    pane_render_report_in_flight: bool,
+    /// The passes that arrived while one report was in flight, merged into one:
+    /// at most one report waits, whatever the pass rate.
+    pending_pane_render_report: PaneRenderReport,
+    /// What each client was last given of each pane, as the pane's
+    /// `contents_change_counter` at delivery - the diff base of the report. Only
+    /// committed when a report carrying the pane is actually handed over.
+    pane_contents_records: HashMap<(ClientId, zellij_utils::data::PaneId), u64>,
+    /// The materializations the pending report carries, committed with it.
+    pending_pane_contents_records: HashMap<(ClientId, zellij_utils::data::PaneId), u64>,
+    /// Reports coalesced since the last "deferred" warning, for its message.
+    deferred_pane_render_reports: u64,
+    last_pane_render_report_deferred_warning: Option<Instant>,
     event_subscribers: event_subscribers::EventSubscribers,
     background_plugin_subscriptions: HashMap<(PluginId, ClientId), HashSet<EventType>>,
     last_reported_plugin_tab_indices: HashMap<PluginId, usize>,
@@ -2258,6 +2304,271 @@ pub(crate) struct Screen {
     pane_mirrors: mirror::PaneMirrors,
     mirror_connector: Arc<dyn zellij_utils::pane_mirror::MirrorConnector>,
     live_views: crate::pane_mirror::SharedLiveViews,
+}
+
+/// Which of `render_to_clients`' two passes a render pass belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenderPhase {
+    RegularClients,
+    Watchers,
+}
+
+impl RenderPhase {
+    const COUNT: usize = 2;
+    fn index(self) -> usize {
+        match self {
+            RenderPhase::RegularClients => 0,
+            RenderPhase::Watchers => 1,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            RenderPhase::RegularClients => "regular clients",
+            RenderPhase::Watchers => "watchers",
+        }
+    }
+}
+
+/// A run of consecutive render passes whose output was dirty the whole time.
+#[derive(Debug, Clone, Copy)]
+struct DirtStreak {
+    started_at: Instant,
+    last_observed_at: Instant,
+    passes: u32,
+    /// This streak has already produced its one log line.
+    logged: bool,
+}
+
+/// How long the output has to stay dirty before it is reported - long enough to
+/// be a loop rather than one heavy frame. A pass that finds the output clean
+/// ends the streak, and so does a gap longer than this between two passes: a
+/// render loop that stopped and later resumed is two streaks, not one.
+const DIRT_STREAK_LOG_AFTER: Duration = Duration::from_secs(2);
+/// At most one report per window, so a loop that keeps stopping and starting
+/// cannot flood the log.
+const DIRT_STREAK_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The most a coalesced pane render report waiting for the plugin thread may
+/// hold. One full report (every rendered pane's viewport, per client) is far
+/// below this - a pending report can never exceed that - so reaching it means
+/// the plugin thread is hopelessly behind and the report is dropped rather than
+/// grown.
+const MAX_PENDING_PANE_RENDER_REPORT_BYTES: usize = 64 * 1024 * 1024;
+/// At most one "pane render report deferred" warning per window: the condition
+/// persists for as long as the plugin thread lags, and the log must not become
+/// the next runaway.
+const PANE_RENDER_REPORT_DEFERRED_WARNING_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Whether the render-loop diagnostic may log. Off with
+/// `ZELLIJ_DIRTY_STREAK_LOG=0`.
+fn dirt_streak_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var(zellij_utils::consts::DIRT_STREAK_LOG_ENV_VAR)
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Tracks, per render phase, whether the screen thread has been asked to render
+/// again and again while the output stayed dirty - the signature of a render
+/// loop that never settles (the 2026-12-04 incident spent 195 CPU-minutes like
+/// this with no terminal input arriving).
+///
+/// Purely diagnostic: nothing here changes what is rendered or sent. The timing
+/// is passed in so the whole thing is testable without a clock.
+#[derive(Debug, Default)]
+struct DirtStreaks {
+    streaks: [Option<DirtStreak>; RenderPhase::COUNT],
+    last_logged: Option<Instant>,
+}
+
+impl DirtStreaks {
+    /// Record one render pass. Returns the streak and phase when this pass should
+    /// produce the (single, rate-limited) report for it.
+    fn observe(
+        &mut self,
+        phase: RenderPhase,
+        dirty: bool,
+        now: Instant,
+    ) -> Option<(DirtStreak, RenderPhase)> {
+        let streak = &mut self.streaks[phase.index()];
+        if streak.is_some_and(|streak| {
+            now.duration_since(streak.last_observed_at) > DIRT_STREAK_LOG_AFTER
+        }) {
+            // Too long since the last pass of this phase to be the same loop.
+            *streak = None;
+        }
+        if !dirty {
+            *streak = None;
+            return None;
+        }
+        let streak = streak.get_or_insert(DirtStreak {
+            started_at: now,
+            last_observed_at: now,
+            passes: 0,
+            logged: false,
+        });
+        streak.last_observed_at = now;
+        streak.passes += 1;
+        if streak.logged || now.duration_since(streak.started_at) < DIRT_STREAK_LOG_AFTER {
+            return None;
+        }
+        if self
+            .last_logged
+            .is_some_and(|last| now.duration_since(last) < DIRT_STREAK_LOG_INTERVAL)
+        {
+            return None;
+        }
+        streak.logged = true;
+        let report = (*streak, phase);
+        self.last_logged = Some(now);
+        Some(report)
+    }
+}
+
+#[cfg(test)]
+mod dirt_streak_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn at(base: Instant, millis: u64) -> Instant {
+        base + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn one_dirty_pass_is_not_a_loop() {
+        let base = Instant::now();
+        let mut streaks = DirtStreaks::default();
+        assert!(streaks
+            .observe(RenderPhase::RegularClients, true, at(base, 0))
+            .is_none());
+    }
+
+    #[test]
+    fn a_streak_that_stays_dirty_reports_once_after_the_threshold() {
+        let base = Instant::now();
+        let mut streaks = DirtStreaks::default();
+        let mut reports = vec![];
+        for millis in [0, 100, 500, 1500, 2000, 2100, 3000, 10_000] {
+            if let Some((streak, phase)) =
+                streaks.observe(RenderPhase::RegularClients, true, at(base, millis))
+            {
+                reports.push((streak.passes, phase));
+            }
+        }
+        assert_eq!(
+            reports,
+            vec![(5, RenderPhase::RegularClients)],
+            "the fifth pass is the first one past 2s, and it reports exactly once"
+        );
+    }
+
+    #[test]
+    fn a_clean_pass_ends_the_streak() {
+        let base = Instant::now();
+        let mut streaks = DirtStreaks::default();
+        for millis in [0, 1000, 1900] {
+            assert!(streaks
+                .observe(RenderPhase::RegularClients, true, at(base, millis))
+                .is_none());
+        }
+        assert!(streaks
+            .observe(RenderPhase::RegularClients, false, at(base, 1950))
+            .is_none());
+        assert!(
+            streaks
+                .observe(RenderPhase::RegularClients, true, at(base, 2000))
+                .is_none(),
+            "a pass after the output settled starts counting from zero again"
+        );
+    }
+
+    #[test]
+    fn a_long_gap_starts_a_new_streak() {
+        let base = Instant::now();
+        let mut streaks = DirtStreaks::default();
+        assert!(streaks
+            .observe(RenderPhase::RegularClients, true, at(base, 0))
+            .is_none());
+        assert!(
+            streaks
+                .observe(RenderPhase::RegularClients, true, at(base, 5000))
+                .is_none(),
+            "5s without a pass is not the same loop, however dirty it is now"
+        );
+    }
+
+    #[test]
+    fn reports_are_rate_limited_but_a_later_loop_is_reported_again() {
+        let base = Instant::now();
+        let mut streaks = DirtStreaks::default();
+        let mut reports = 0;
+        for millis in (0..=3000).step_by(100) {
+            if streaks
+                .observe(RenderPhase::RegularClients, true, at(base, millis))
+                .is_some()
+            {
+                reports += 1;
+            }
+        }
+        assert_eq!(reports, 1);
+        // the output settles, then a new loop starts a second later - still
+        // inside the rate-limit window, so it stays quiet
+        streaks.observe(RenderPhase::RegularClients, false, at(base, 3100));
+        for millis in (3200..=4100).step_by(100) {
+            if streaks
+                .observe(RenderPhase::RegularClients, true, at(base, millis))
+                .is_some()
+            {
+                reports += 1;
+            }
+        }
+        assert_eq!(reports, 1);
+        streaks.observe(RenderPhase::RegularClients, false, at(base, 4200));
+        for millis in (4300..=9000).step_by(100) {
+            if streaks
+                .observe(RenderPhase::RegularClients, true, at(base, millis))
+                .is_some()
+            {
+                reports += 1;
+            }
+        }
+        assert_eq!(reports, 1, "the window is a minute long");
+        streaks.observe(RenderPhase::RegularClients, false, at(base, 61_000));
+        for millis in (62_000..=65_000).step_by(100) {
+            if streaks
+                .observe(RenderPhase::RegularClients, true, at(base, millis))
+                .is_some()
+            {
+                reports += 1;
+            }
+        }
+        assert_eq!(reports, 2, "a loop after the window is reported again");
+    }
+
+    #[test]
+    fn the_two_render_phases_keep_their_own_streaks() {
+        let base = Instant::now();
+        let mut streaks = DirtStreaks::default();
+        for millis in [0, 500, 1000] {
+            assert!(streaks
+                .observe(RenderPhase::RegularClients, true, at(base, millis))
+                .is_none());
+        }
+        assert!(
+            streaks
+                .observe(RenderPhase::Watchers, true, at(base, 1100))
+                .is_none(),
+            "the watcher phase has only been dirty for one pass"
+        );
+        assert!(
+            streaks
+                .observe(RenderPhase::RegularClients, true, at(base, 2000))
+                .is_some(),
+            "the regular phase is the one that has been dirty for 2s"
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2478,6 +2789,7 @@ impl Screen {
             client_kitty_host_state: Rc::new(RefCell::new(HashMap::new())),
             structured_render_clients: Rc::new(RefCell::new(HashMap::new())),
             render_waits_for_ack: false,
+            dirt_streaks: DirtStreaks::default(),
             clipboard_paste_clients: HashMap::new(),
             pending_client_vte_instructions: HashMap::new(),
             style: client_attributes.style,
@@ -2556,6 +2868,16 @@ impl Screen {
             cached_layouts: vec![],
             cached_layout_errors: vec![],
             pane_render_subscribers: HashMap::new(),
+            // Starts as a consumer: a wrong-high count costs the old work, a
+            // wrong-low one would leave a subscriber without reports. The plugin
+            // thread corrects it as soon as it knows.
+            pane_render_report_consumers: true,
+            pane_render_report_in_flight: false,
+            pending_pane_render_report: Default::default(),
+            pane_contents_records: HashMap::new(),
+            pending_pane_contents_records: HashMap::new(),
+            deferred_pane_render_reports: 0,
+            last_pane_render_report_deferred_warning: None,
             event_subscribers: Default::default(),
             pane_mirrors: Default::default(),
             mirror_connector: Arc::new(zellij_utils::remote_mirror::RoutingConnector),
@@ -5942,6 +6264,11 @@ impl Screen {
 
             output.collect_ansi_pane_contents =
                 self.pane_render_subscribers.values().any(|s| s.ansi);
+            // A pass nobody consumes the pane render report on must not build it:
+            // in the incident's shape (216 panes, no subscribing plugin, no CLI
+            // subscriber) that materialization was the per-pass allocator.
+            output.skip_pane_render_report = !self.pane_render_report_is_consumed();
+            output.set_pane_contents_records(std::mem::take(&mut self.pane_contents_records));
 
             for (tab_index, tab) in &mut self.tabs {
                 if tab.has_selectable_tiled_panes() {
@@ -5970,18 +6297,19 @@ impl Screen {
                     .send_to_background_jobs(BackgroundJob::RenderToClientsAt(deadline));
             }
             let pane_render_report = output.drain_pane_render_report();
+            self.pane_contents_records = output.take_pane_contents_records();
+            let staged_pane_contents_records = output.take_staged_pane_contents_records();
 
-            // Subscriber delivery — gated behind is_empty() for zero overhead
+            // Subscriber delivery - reads the report here, before it is queued for
+            // the plugin thread, so the CLI/web path is unaffected by coalescing.
             if !self.pane_render_subscribers.is_empty() {
                 self.deliver_to_pane_subscribers_from_report(&pane_render_report);
             }
 
-            let _ = self
-                .bus
-                .senders
-                .send_to_plugin(PluginInstruction::PaneRenderReport(pane_render_report));
+            self.queue_pane_render_report(pane_render_report, staged_pane_contents_records);
 
             non_watcher_output_was_dirty = output.is_dirty();
+            self.observe_render_dirtiness(&output, RenderPhase::RegularClients);
 
             let mut bell_state_changed = false;
             let mut has_bell = false;
@@ -6119,6 +6447,10 @@ impl Screen {
                     self.structured_render_clients.clone(),
                 );
 
+                // No consumer reads a watcher frame's pane render report, and the
+                // report is never drained from this `Output`.
+                watcher_output.skip_pane_render_report = true;
+
                 let focused_tab_index_of_followed_client_id =
                     *self.active_tab_ids.get(&followed_client_id).unwrap_or(&0);
                 let followed_content_size = self
@@ -6171,7 +6503,9 @@ impl Screen {
                 }
 
                 // Send the rendered output to all watcher clients
-                if watcher_output.is_dirty() {
+                let watcher_output_is_dirty = watcher_output.is_dirty();
+                self.observe_render_dirtiness(&watcher_output, RenderPhase::Watchers);
+                if watcher_output_is_dirty {
                     let mut watcher_render_output: HashMap<ClientId, RenderPayload> =
                         HashMap::new();
 
@@ -6232,6 +6566,94 @@ impl Screen {
         }
 
         Ok(())
+    }
+
+    /// Report, once per streak and rate limited, a render loop that has not
+    /// settled: the output was dirty on every pass of this phase for longer than
+    /// `DIRT_STREAK_LOG_AFTER`.
+    ///
+    /// This runs on the screen thread and is the instrument for the failure this
+    /// exists for: when the thread spins with no terminal input, `is_dirty` says
+    /// yes every time and nothing says which of its clauses is holding. Cost when
+    /// it is not triggered is one `Instant::now()` plus a few field writes per
+    /// render pass; the maps are only walked (and no `RefCell` is borrowed) once
+    /// the streak has crossed its threshold.
+    fn observe_render_dirtiness(&mut self, output: &Output, phase: RenderPhase) {
+        let Some((streak, phase)) = self
+            .dirt_streaks
+            .observe(phase, output.is_dirty(), Instant::now())
+        else {
+            return;
+        };
+        if !dirt_streak_log_enabled() {
+            return;
+        }
+        let breakdown = output.dirty_breakdown();
+        log::warn!(
+            "render loop did not settle: {} dirty render pass(es) in {}ms for {} - dirty clauses [{}]; \
+             pre_vte {} client(s)/{} entry(ies)/~{}B, post_vte {} client(s)/{} entry(ies)/~{}B, \
+             character chunks {} client(s)/{} chunk(s)/~{}B, sixel {} client(s)/{} chunk(s)/~{}B, \
+             kitty {} client(s)/{} chunk(s)/~{}B; clients [{}]",
+            streak.passes,
+            Instant::now().duration_since(streak.started_at).as_millis(),
+            phase.name(),
+            breakdown.clauses.names().join(", "),
+            breakdown.pre_vte_instructions.clients,
+            breakdown.pre_vte_instructions.entries,
+            breakdown.pre_vte_instructions.bytes,
+            breakdown.post_vte_instructions.clients,
+            breakdown.post_vte_instructions.entries,
+            breakdown.post_vte_instructions.bytes,
+            breakdown.client_character_chunks.clients,
+            breakdown.client_character_chunks.entries,
+            breakdown.client_character_chunks.bytes,
+            breakdown.sixel_chunks.clients,
+            breakdown.sixel_chunks.entries,
+            breakdown.sixel_chunks.bytes,
+            breakdown.client_kitty_chunks.clients,
+            breakdown.client_kitty_chunks.entries,
+            breakdown.client_kitty_chunks.bytes,
+            self.describe_dirty_clients(&breakdown.clients),
+        );
+    }
+
+    /// Name each client with output queued and what it is: attached to which tab,
+    /// watching, structured, or neither (a `zellij action` connection that never
+    /// attaches - its output can never be serialized).
+    fn describe_dirty_clients(&self, clients: &BTreeSet<ClientId>) -> String {
+        let connected = self.connected_clients.borrow();
+        let structured = self.structured_render_clients.borrow();
+        clients
+            .iter()
+            .map(|client_id| {
+                let kind = if self.watcher_clients.contains_key(client_id) {
+                    "watcher".to_owned()
+                } else {
+                    match connected.get(client_id) {
+                        Some(is_web_client) => match self.active_tab_ids.get(client_id) {
+                            Some(tab_index) => format!(
+                                "attached to tab {}{}",
+                                tab_index,
+                                if *is_web_client { " (web)" } else { "" }
+                            ),
+                            None => "attached, no active tab".to_owned(),
+                        },
+                        None => "not attached (cli)".to_owned(),
+                    }
+                };
+                let structured = if structured
+                    .get(client_id)
+                    .map(|state| state.enabled)
+                    .unwrap_or(false)
+                {
+                    ", structured"
+                } else {
+                    ""
+                };
+                format!("{:?}: {}{}", client_id, kind, structured)
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
     /// Returns a mutable reference to this [`Screen`]'s tabs.
@@ -7109,7 +7531,21 @@ impl Screen {
         self.client_sizes.remove(&client_id);
         self.client_display_slots.borrow_mut().remove(&client_id);
         self.release_structured_render_state(client_id);
+        // A watcher whose render delivery failed arrives here as a plain
+        // `RemoveClient`; `RemoveWatcherClient` is a different instruction. Drop
+        // the watcher entry as well, or `has_watchers` stays true forever and
+        // every dirty pass renders, serializes and fails to deliver a frame for
+        // a client that is gone.
+        self.watcher_clients.remove(&client_id);
         self.pane_render_subscribers.remove(&client_id);
+        // The report is per client: a departed client's entries are materialized
+        // by nobody, and its recorded counters would otherwise live as long as the
+        // session does.
+        self.pane_contents_records
+            .retain(|(recorded_client_id, _), _| recorded_client_id != &client_id);
+        self.pending_pane_contents_records
+            .retain(|(recorded_client_id, _), _| recorded_client_id != &client_id);
+        self.pending_pane_render_report.remove_client(client_id);
         self.event_subscribers.remove(&client_id);
         self.background_plugin_subscriptions
             .retain(|(_plugin_id, c_id), _subscriptions| c_id != &client_id);
@@ -10744,6 +11180,140 @@ impl Screen {
             );
         }
     }
+    fn pane_render_report_is_consumed(&self) -> bool {
+        self.pane_render_report_consumers || !self.pane_render_subscribers.is_empty()
+    }
+    /// Coalesce this pass' pane render report onto the plugin thread: at most one
+    /// report is in flight, and at most one merged report waits behind it.
+    ///
+    /// `to_plugin` is unbounded (`lib.rs`) and the report is a full map of every
+    /// rendered pane's viewport per client, built on every pass. A plugin thread
+    /// that is slower than the pass rate (97 plugin instances, a blocking WASM
+    /// call) therefore accumulated reports without any ceiling. Merging keeps the
+    /// newest contents per pane, so what a plugin can miss is an intermediate
+    /// state between two plugin-thread iterations - never the current contents,
+    /// and never the order of a pane's changes.
+    ///
+    /// The bound: at most two reports exist (one in flight, one merged pending),
+    /// and a merged report cannot exceed one full report because every pane
+    /// appears in it at most once. `MAX_PENDING_PANE_RENDER_REPORT_BYTES` is the
+    /// second line of defence behind that.
+    fn queue_pane_render_report(
+        &mut self,
+        report: PaneRenderReport,
+        staged_pane_contents_records: HashMap<(ClientId, zellij_utils::data::PaneId), u64>,
+    ) {
+        if report.is_empty() {
+            return;
+        }
+        if self.pane_render_report_in_flight {
+            self.deferred_pane_render_reports += 1;
+            self.warn_pane_render_report_deferred();
+        }
+        self.pending_pane_render_report.merge(report);
+        // Held back until the report is handed over: a pending report that never
+        // leaves is not a delivery, and with a delta report a wrongly recorded
+        // pane would be lost for good.
+        self.pending_pane_contents_records
+            .extend(staged_pane_contents_records);
+        if self.pending_pane_render_report.approx_bytes() > MAX_PENDING_PANE_RENDER_REPORT_BYTES {
+            // More than one full report is pending, which means the plugin thread
+            // is hopelessly behind. Drop the pending report so its memory cannot
+            // grow past the cap, and drop its records with it: the next pass
+            // materializes those panes again, so nothing is lost for good.
+            self.warn_pending_pane_render_report_dropped(
+                self.pending_pane_render_report.approx_bytes(),
+            );
+            self.pending_pane_render_report = PaneRenderReport::default();
+            self.pending_pane_contents_records.clear();
+        }
+        self.flush_pane_render_report();
+    }
+    /// Hand the pending report to the plugin thread, unless one is still in
+    /// flight. Records the panes it carries as delivered - and only when the
+    /// report actually left.
+    fn flush_pane_render_report(&mut self) {
+        if self.pane_render_report_in_flight || self.pending_pane_render_report.is_empty() {
+            return;
+        }
+        let report = std::mem::take(&mut self.pending_pane_render_report);
+        match self
+            .bus
+            .senders
+            .send_to_plugin(PluginInstruction::PaneRenderReport(report))
+        {
+            Ok(()) => {
+                for (client_and_pane, change_counter) in self.pending_pane_contents_records.drain()
+                {
+                    self.pane_contents_records
+                        .insert(client_and_pane, change_counter);
+                }
+                self.pane_render_report_in_flight = true;
+            },
+            Err(e) => {
+                // The plugin thread is gone, so this report reached nobody: do not
+                // record its panes as delivered and do not latch `in_flight`.
+                // Committing them would suppress those panes from every later
+                // (delta) report, and latching the slot would stop reports for the
+                // rest of the session - `PaneRenderReportHandled` only ever comes
+                // back for a report that was received. The staged records go with
+                // the report (a record must never describe a report it was not in),
+                // and because nothing is committed the next pass materializes those
+                // panes again and retries.
+                self.pending_pane_contents_records.clear();
+                self.warn_pane_render_report_undeliverable(&e);
+            },
+        }
+    }
+    fn warn_pane_render_report_undeliverable(&mut self, error: &anyhow::Error) {
+        let now = Instant::now();
+        if let Some(last_warning) = self.last_pane_render_report_deferred_warning {
+            if now.duration_since(last_warning) < PANE_RENDER_REPORT_DEFERRED_WARNING_INTERVAL {
+                return;
+            }
+        }
+        self.last_pane_render_report_deferred_warning = Some(now);
+        log::error!(
+            "failed to hand a pane render report to the plugin thread, keeping it pending: {}",
+            error
+        );
+    }
+    fn warn_pending_pane_render_report_dropped(&mut self, bytes: usize) {
+        let now = Instant::now();
+        if let Some(last_warning) = self.last_pane_render_report_deferred_warning {
+            if now.duration_since(last_warning) < PANE_RENDER_REPORT_DEFERRED_WARNING_INTERVAL {
+                return;
+            }
+        }
+        self.last_pane_render_report_deferred_warning = Some(now);
+        log::warn!(
+            "dropped a {} byte pending pane render report: the plugin thread is too far behind to deliver it",
+            bytes
+        );
+    }
+    fn warn_pane_render_report_deferred(&mut self) {
+        let now = Instant::now();
+        let should_warn = self
+            .last_pane_render_report_deferred_warning
+            .map(|last_warning| {
+                now.duration_since(last_warning) >= PANE_RENDER_REPORT_DEFERRED_WARNING_INTERVAL
+            })
+            .unwrap_or(true);
+        if !should_warn {
+            return;
+        }
+        self.last_pane_render_report_deferred_warning = Some(now);
+        log::warn!(
+            "the plugin thread is behind: coalesced {} pane render report(s), {} pane(s) pending",
+            self.deferred_pane_render_reports,
+            self.pending_pane_render_report
+                .all_pane_contents
+                .values()
+                .map(|panes| panes.len())
+                .sum::<usize>()
+        );
+        self.deferred_pane_render_reports = 0;
+    }
     fn deliver_to_pane_subscribers_from_report(&mut self, report: &PaneRenderReport) {
         let Some(pane_map) = report.all_pane_contents.values().next() else {
             return;
@@ -10860,6 +11430,18 @@ impl Screen {
         if let zellij_utils::data::PaneId::Plugin(plugin_pane_id) = pane_id {
             self.forget_live_views_of_closed_pane(plugin_pane_id);
         }
+        // Pane ids are monotonic, so a stale record cannot suppress a report for a
+        // future pane - this is hygiene for a session that opens and closes panes
+        // for days, not a correctness invariant.
+        self.pane_contents_records
+            .retain(|(_, recorded_pane_id), _| recorded_pane_id != &pane_id);
+        self.pending_pane_contents_records
+            .retain(|(_, recorded_pane_id), _| recorded_pane_id != &pane_id);
+        self.pending_pane_render_report.remove_pane(pane_id);
+        let _ = self
+            .bus
+            .senders
+            .send_to_plugin(PluginInstruction::PrunePaneRenderReport(pane_id));
         let mut dead_subscribers = Vec::new();
 
         for (subscriber_id, subscription) in &mut self.pane_render_subscribers {
@@ -12275,6 +12857,39 @@ pub(crate) fn screen_thread_main(
             } => {
                 let tab_info = screen.get_tab_info(tab_id);
                 let _ = response_channel.send(tab_info);
+            },
+            ScreenInstruction::PaneTabLookup {
+                pane_id,
+                response_channel,
+            } => {
+                let tab_id = screen
+                    .get_tabs()
+                    .values()
+                    .find(|tab| tab.has_pane_with_pid(&pane_id))
+                    .map(|tab| tab.id);
+                if tab_id.is_none() {
+                    log::warn!("Failed to resolve pane {:?} to a tab", pane_id);
+                }
+                let _ = response_channel.send(tab_id);
+            },
+            ScreenInstruction::SetPaneSplitSize {
+                pane_id,
+                split_size,
+                response_channel,
+            } => {
+                let result = screen
+                    .get_tabs_mut()
+                    .values_mut()
+                    .find(|tab| tab.has_pane_with_pid(&pane_id))
+                    .map(|tab| tab.set_split_size_by_pane_id(pane_id, split_size))
+                    .unwrap_or_else(|| {
+                        Err(anyhow!("Pane with id {:?} not found", pane_id))
+                    });
+                if let Err(e) = result.as_ref() {
+                    log::error!("Failed to set split size of pane {:?}: {:?}", pane_id, e);
+                }
+                let _ = response_channel.send(result.map_err(|e| format!("{:?}", e)));
+                screen.render(None)?;
             },
             ScreenInstruction::ListClientsToPlugin(plugin_id, client_id) => {
                 let err_context = || format!("Failed to dump layout");
@@ -16248,6 +16863,13 @@ pub(crate) fn screen_thread_main(
                         .extend(subscriptions);
                     screen.report_pane_and_tab_state_to_plugin(plugin_id, client_id)?;
                 }
+            },
+            ScreenInstruction::SetPaneRenderReportConsumers(consumers) => {
+                screen.pane_render_report_consumers = consumers;
+            },
+            ScreenInstruction::PaneRenderReportHandled => {
+                screen.pane_render_report_in_flight = false;
+                screen.flush_pane_render_report();
             },
             ScreenInstruction::ClearHintTextCache => {
                 for tab in screen.tabs.values_mut() {

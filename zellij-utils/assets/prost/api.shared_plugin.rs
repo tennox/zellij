@@ -16,6 +16,23 @@ pub struct EventContext {
     pub slot_id: ::core::option::Option<u32>,
     #[prost(uint32, optional, tag="2")]
     pub client_id: ::core::option::Option<u32>,
+    #[prost(uint32, optional, tag="5")]
+    pub caller_tab_id: ::core::option::Option<u32>,
+    #[prost(oneof="event_context::CallerPane", tags="3, 4")]
+    pub caller_pane: ::core::option::Option<event_context::CallerPane>,
+}
+/// Nested message and enum types in `EventContext`.
+pub mod event_context {
+    #[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum CallerPane {
+        /// the caller is a terminal pane with this id
+        #[prost(uint32, tag="3")]
+        CallerTerminalPaneId(u32),
+        /// the caller is a plugin pane with this id
+        #[prost(uint32, tag="4")]
+        CallerPluginPaneId(u32),
+    }
 }
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Clone, PartialEq, ::prost::Message)]

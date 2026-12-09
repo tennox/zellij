@@ -173,6 +173,7 @@ pub enum PluginInstruction {
         skip_cache: bool,
         cli_client_id: ClientId,
         caller_pane_id: Option<PaneId>,
+        caller_tab_id: Option<usize>,
         popup: Option<PipePopupPlacement>,
         popup_focused: bool,
         popup_capture_all_keys: bool,
@@ -217,6 +218,8 @@ pub enum PluginInstruction {
         cli_client_id: ClientId,
         plugin_and_client_id: Option<(u32, ClientId)>,
         notification_end: Option<NotificationEnd>,
+        caller_pane_id: Option<PaneId>,
+        caller_tab_id: Option<usize>,
     },
     CachePluginEvents {
         plugin_id: PluginId,
@@ -249,6 +252,11 @@ pub enum PluginInstruction {
     RecordPluginError(PluginId, error_log::ErrorReport),
     /// A plugin instance's commands ran into errors: take all it gathered.
     RecordPluginErrors(PluginId, error_log::ErrorReports),
+    /// A plugin instance subscribed to or unsubscribed from `PaneRenderReport`,
+    /// or an instance holding such a subscription went away.
+    PaneRenderReportSubscriptionsChanged,
+    /// A pane closed: forget its last-known contents.
+    PrunePaneRenderReport(zellij_utils::data::PaneId),
     /// A plugin subscribed to or unsubscribed from `PluginApiTrace`.
     ApiTraceSubscriptionsChanged,
     /// Send the trace records waiting to the trace's subscribers.
@@ -373,6 +381,12 @@ impl From<&PluginInstruction> for PluginContext {
             PluginInstruction::ApiTraceSubscriptionsChanged => {
                 PluginContext::ApiTraceSubscriptionsChanged
             },
+            PluginInstruction::PaneRenderReportSubscriptionsChanged => {
+                PluginContext::PaneRenderReportSubscriptionsChanged
+            },
+            PluginInstruction::PrunePaneRenderReport(..) => {
+                PluginContext::PrunePaneRenderReport
+            },
             PluginInstruction::RedactDiagnostics(..) => PluginContext::RedactDiagnostics,
             PluginInstruction::FlushApiTrace => PluginContext::FlushApiTrace,
             PluginInstruction::ChangePluginHostDir(..) => PluginContext::ChangePluginHostDir,
@@ -453,6 +467,16 @@ pub(crate) fn plugin_thread_main(
         default_keybinds,
     );
     wasm_bridge.set_redacting_diagnostics(redact_diagnostics);
+
+    // Plugins load here and subscribe asynchronously, so nothing subscribes yet;
+    // `Screen` starts out assuming a consumer and needs to be told otherwise, or
+    // it builds a report nobody reads forever. Every later change is reported by
+    // `PaneRenderReportSubscriptionsChanged`.
+    let _ = bus
+        .senders
+        .send_to_screen(ScreenInstruction::SetPaneRenderReportConsumers(
+            wasm_bridge.has_pane_render_report_consumers(),
+        ));
 
     for run_plugin_or_alias in background_plugins {
         load_background_plugin(
@@ -618,7 +642,12 @@ pub(crate) fn plugin_thread_main(
                                 ),
                             };
                             wasm_bridge.pipe_messages(
-                                pipe_messages,
+                                pipe_messages
+                                    .into_iter()
+                                    .map(|(plugin_id, client_id, pipe_message)| {
+                                        (plugin_id, client_id, None, pipe_message)
+                                    })
+                                    .collect(),
                                 shutdown_send.clone(),
                                 None,
                             )?;
@@ -1188,6 +1217,15 @@ pub(crate) fn plugin_thread_main(
             PluginInstruction::ApiTraceSubscriptionsChanged => {
                 wasm_bridge.refresh_api_trace();
             },
+            PluginInstruction::PaneRenderReportSubscriptionsChanged => {
+                let consumers = wasm_bridge.has_pane_render_report_consumers();
+                let _ = bus
+                    .senders
+                    .send_to_screen(ScreenInstruction::SetPaneRenderReportConsumers(consumers));
+            },
+            PluginInstruction::PrunePaneRenderReport(pane_id) => {
+                wasm_bridge.prune_pane_render_report(pane_id);
+            },
             PluginInstruction::RedactDiagnostics(redact) => {
                 wasm_bridge.set_redacting_diagnostics(redact);
             },
@@ -1237,6 +1275,7 @@ pub(crate) fn plugin_thread_main(
                 skip_cache,
                 cli_client_id,
                 caller_pane_id,
+                caller_tab_id,
                 popup,
                 popup_focused,
                 popup_capture_all_keys,
@@ -1261,7 +1300,12 @@ pub(crate) fn plugin_thread_main(
                         PipePopupRoute::Queued => {},
                         PipePopupRoute::Deliver(plugin_id, client_id, pipe_message) => {
                             wasm_bridge.pipe_messages(
-                                vec![(Some(plugin_id), Some(client_id), pipe_message)],
+                                vec![(
+                                    Some(plugin_id),
+                                    Some(client_id),
+                                    Some((caller_pane_id, caller_tab_id)),
+                                    pipe_message,
+                                )],
                                 shutdown_send.clone(),
                                 None,
                             )?;
@@ -1310,6 +1354,7 @@ pub(crate) fn plugin_thread_main(
                 let should_float = floating.unwrap_or(true);
                 let mut pipe_messages = vec![];
                 let floating_pane_coordinates = None; // TODO: do we want to allow this?
+                let caller_identity = (caller_pane_id, caller_tab_id);
                 match plugin {
                     Some(plugin_url) => {
                         // send to specific plugin(s)
@@ -1327,6 +1372,7 @@ pub(crate) fn plugin_thread_main(
                             &name,
                             &payload,
                             &args,
+                            Some(caller_identity),
                             &bus,
                             &mut wasm_bridge,
                             &plugin_aliases,
@@ -1341,6 +1387,7 @@ pub(crate) fn plugin_thread_main(
                             &name,
                             &payload,
                             &args,
+                            Some(caller_identity),
                             &mut wasm_bridge,
                             &mut pipe_messages,
                         );
@@ -1441,15 +1488,19 @@ pub(crate) fn plugin_thread_main(
                 cli_client_id,
                 plugin_and_client_id,
                 notification_end,
+                caller_pane_id,
+                caller_tab_id,
             } => {
                 let should_float = floating.unwrap_or(true);
                 let mut pipe_messages = vec![];
                 let floating_pane_coordinates = None; // TODO: do we want to allow this?
+                let caller_identity = (caller_pane_id, caller_tab_id);
                 if let Some((plugin_id, client_id)) = plugin_and_client_id {
                     let is_private = true;
                     pipe_messages.push((
                         Some(plugin_id),
                         Some(client_id),
+                        Some(caller_identity),
                         PipeMessage::new(PipeSource::Keybind, name, &payload, &args, is_private),
                     ));
                 } else {
@@ -1470,6 +1521,7 @@ pub(crate) fn plugin_thread_main(
                                 &name,
                                 &payload,
                                 &args,
+                                Some(caller_identity),
                                 &bus,
                                 &mut wasm_bridge,
                                 &plugin_aliases,
@@ -1484,6 +1536,7 @@ pub(crate) fn plugin_thread_main(
                                 &name,
                                 &payload,
                                 &args,
+                                Some(caller_identity),
                                 &mut wasm_bridge,
                                 &mut pipe_messages,
                             );
@@ -1504,6 +1557,10 @@ pub(crate) fn plugin_thread_main(
                 message,
             } => {
                 let mut pipe_messages = vec![];
+                // the caller of a plugin-originated pipe is the plugin's own pane (if it has one)
+                let caller_identity =
+                    crate::route::query_tab_of_pane(&bus.senders, PaneId::Plugin(source_plugin_id))
+                        .map(|caller_tab_id| (Some(PaneId::Plugin(source_plugin_id)), Some(caller_tab_id)));
                 let skip_cache = message
                     .new_plugin_args
                     .as_ref()
@@ -1540,6 +1597,7 @@ pub(crate) fn plugin_thread_main(
                             &message.message_name,
                             &message.message_payload,
                             &Some(message.message_args),
+                            caller_identity,
                             &bus,
                             &mut wasm_bridge,
                             &plugin_aliases,
@@ -1552,6 +1610,7 @@ pub(crate) fn plugin_thread_main(
                         pipe_messages.push((
                             Some(destination_plugin_id),
                             None,
+                            caller_identity,
                             PipeMessage::new(
                                 PipeSource::Plugin(source_plugin_id),
                                 message.message_name,
@@ -1567,6 +1626,7 @@ pub(crate) fn plugin_thread_main(
                         pipe_messages.push((
                             Some(destination_plugin_id),
                             None,
+                            caller_identity,
                             PipeMessage::new(
                                 PipeSource::Plugin(source_plugin_id),
                                 message.message_name,
@@ -1583,6 +1643,7 @@ pub(crate) fn plugin_thread_main(
                             &message.message_name,
                             &message.message_payload,
                             &Some(message.message_args),
+                            caller_identity,
                             &mut wasm_bridge,
                             &mut pipe_messages,
                         );
@@ -1688,9 +1749,25 @@ pub(crate) fn plugin_thread_main(
                     .non_fatal();
             },
             PluginInstruction::PaneRenderReport(pane_render_report) => {
-                wasm_bridge
-                    .handle_pane_render_report(pane_render_report, shutdown_send.clone())
-                    .non_fatal();
+                // `Handled` goes out even when a subscriber failed to take the
+                // report: it is what releases the screen thread's in-flight slot,
+                // and a report this thread will not retry must not wedge the
+                // pipeline for the rest of the session. The failure itself is
+                // logged instead of swallowed.
+                if let Err(e) =
+                    wasm_bridge.handle_pane_render_report(pane_render_report, shutdown_send.clone())
+                {
+                    log::error!(
+                        "failed to hand a pane render report to the subscribed plugins: {}",
+                        e
+                    );
+                }
+                // The screen thread holds at most one report in flight and one
+                // merged pending; this is what releases the next one, so a report
+                // is never waiting for the next pass to be delivered.
+                let _ = bus
+                    .senders
+                    .send_to_screen(ScreenInstruction::PaneRenderReportHandled);
             },
             PluginInstruction::UserInput {
                 client_id,
@@ -1782,6 +1859,7 @@ pub(crate) fn plugin_thread_main(
                         vec![(
                             Some(plugin_id),
                             Some(client_id),
+                            None,
                             PipeMessage::new(PipeSource::Keybind, pipe_name, &None, &None, true),
                         )],
                         shutdown_send.clone(),
@@ -1853,8 +1931,16 @@ fn pipe_to_all_plugins(
     name: &str,
     payload: &Option<String>,
     args: &Option<BTreeMap<String, String>>,
+    caller_identity: Option<(Option<PaneId>, Option<usize>)>, // (pane_id, tab_id) of the caller
     wasm_bridge: &mut WasmBridge,
-    pipe_messages: &mut Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)>,
+    pipe_messages: &mut Vec<
+        (
+            Option<PluginId>,
+            Option<ClientId>,
+            Option<(Option<PaneId>, Option<usize>)>, // caller identity
+            PipeMessage,
+        ),
+    >,
 ) {
     let is_private = false;
     let all_plugin_ids = wasm_bridge.all_plugin_ids();
@@ -1862,6 +1948,7 @@ fn pipe_to_all_plugins(
         pipe_messages.push((
             Some(plugin_id),
             Some(client_id),
+            caller_identity,
             PipeMessage::new(pipe_source.clone(), name, payload, &args, is_private),
         ));
     }
@@ -1869,6 +1956,7 @@ fn pipe_to_all_plugins(
         pipe_messages.push((
             Some(instance_id),
             None,
+            caller_identity,
             PipeMessage::new(pipe_source.clone(), name, payload, &args, is_private),
         ));
     }
@@ -1884,10 +1972,18 @@ fn pipe_to_specific_plugins(
     pane_id_to_replace: &Option<PaneId>,
     pane_title: &Option<String>,
     cli_client_id: Option<ClientId>,
-    pipe_messages: &mut Vec<(Option<PluginId>, Option<ClientId>, PipeMessage)>,
+    pipe_messages: &mut Vec<
+        (
+            Option<PluginId>,
+            Option<ClientId>,
+            Option<(Option<PaneId>, Option<usize>)>, // caller identity
+            PipeMessage,
+        ),
+    >,
     name: &str,
     payload: &Option<String>,
     args: &Option<BTreeMap<String, String>>,
+    caller_identity: Option<(Option<PaneId>, Option<usize>)>, // (pane_id, tab_id) of the caller
     bus: &Bus<PluginInstruction>,
     wasm_bridge: &mut WasmBridge,
     plugin_aliases: &PluginAliases,
@@ -1921,6 +2017,7 @@ fn pipe_to_specific_plugins(
                 pipe_messages.push((
                     Some(plugin_id),
                     client_id,
+                    caller_identity,
                     PipeMessage::new(pipe_source.clone(), name, payload, args, is_private),
                 ));
             }

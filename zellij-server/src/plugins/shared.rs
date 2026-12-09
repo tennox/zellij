@@ -23,6 +23,7 @@ use wasmi::Engine;
 use zellij_utils::data::KeybindsVec;
 use zellij_utils::data::{
     Event, EventContext, EventType, PermissionStatus, PipeMessage, PipeSource, RenderResponse, Slot,
+    SlotKind,
 };
 use zellij_utils::errors::prelude::*;
 use zellij_utils::input::command::TerminalAction;
@@ -314,6 +315,13 @@ pub fn render_targets(
 ) -> Result<Vec<PluginRenderAsset>> {
     let mut assets = vec![];
     for (slot_id, client_id) in targets {
+        let slot_kind = running_plugin
+            .store
+            .data()
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.slots.get(slot_id))
+            .map(|slot| slot.kind);
         let size = running_plugin
             .store
             .data()
@@ -321,6 +329,20 @@ pub fn render_targets(
             .as_ref()
             .and_then(|shared| shared.renderable_slot(*slot_id));
         let Some((rows, columns)) = size else {
+            // The slot has no geometry yet (e.g. a pane that was just added but not laid
+            // out). Rendering it would fail; a bare drop means the render request is lost
+            // forever and the slot stays blank until some unrelated event triggers a
+            // render. Instead, pane slots are queued here and flushed by resize_job and
+            // visibility_job once the slot has geometry (and, for the client, visibility).
+            if slot_kind == Some(SlotKind::Pane) {
+                if let Some(shared) = running_plugin.store.data_mut().shared.as_mut() {
+                    if !shared.pending_render_targets.contains(&(*slot_id, *client_id)) {
+                        shared
+                            .pending_render_targets
+                            .push((*slot_id, *client_id));
+                    }
+                }
+            }
             continue;
         };
         set_call_context(running_plugin, Some(*slot_id), Some(*client_id), true);
@@ -362,6 +384,33 @@ fn targets_for(
         .as_ref()
         .map(|shared| shared.render_targets(render))
         .unwrap_or_default()
+}
+
+/// Take the pending (deferred) render targets, re-queueing any that are still waiting for
+/// geometry or whose client cannot see the slot. Returns the targets that are ready to be
+/// rendered now.
+fn flush_render_targets(running_plugin: &mut RunningPlugin) -> Vec<(PluginId, ClientId)> {
+    let mut ready = vec![];
+    if let Some(shared) = running_plugin.store.data_mut().shared.as_mut() {
+        let pending = std::mem::take(&mut shared.pending_render_targets);
+        for (slot_id, client_id) in pending {
+            if !shared.clients.contains(&client_id) || !shared.slots.contains_key(&slot_id) {
+                // the client left the session or the slot is gone - nothing to render anymore
+                continue;
+            }
+            if shared.renderable_slot(slot_id).is_none()
+                || !shared.client_can_see(client_id, slot_id)
+            {
+                // still waiting - keep it queued
+                if !shared.pending_render_targets.contains(&(slot_id, client_id)) {
+                    shared.pending_render_targets.push((slot_id, client_id));
+                }
+                continue;
+            }
+            ready.push((slot_id, client_id));
+        }
+    }
+    ready
 }
 
 fn render_and_send(
@@ -792,11 +841,16 @@ pub fn resize_job(
         None => false,
     };
     if changed {
-        if let Err(e) = render_request(
-            &senders,
-            &mut running_plugin,
-            RenderResponse::Slots(vec![slot_id]),
-        ) {
+        // the slot just gained (or changed) geometry - flush any renders that were
+        // deferred while it had none
+        let flushed = flush_render_targets(&mut running_plugin);
+        let mut targets = targets_for(&running_plugin, &RenderResponse::Slots(vec![slot_id]));
+        for target in flushed {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        if let Err(e) = render_and_send(&senders, &mut running_plugin, targets) {
             report_instance_error(&senders, &running_plugin, e);
         }
     }
@@ -823,7 +877,15 @@ pub fn visibility_job(
             .into_iter()
             .filter(|target| !before.contains(target))
             .collect();
-    if let Err(e) = render_and_send(&senders, &mut running_plugin, newly_visible) {
+    // visibility may have made deferred renders (queued while their slot had no geometry)
+    // renderable - flush them along with the newly visible ones
+    let mut targets = newly_visible;
+    for target in flush_render_targets(&mut running_plugin) {
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    if let Err(e) = render_and_send(&senders, &mut running_plugin, targets) {
         report_instance_error(&senders, &running_plugin, e);
     }
 }

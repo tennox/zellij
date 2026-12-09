@@ -1586,6 +1586,12 @@ impl Pane for TerminalPane {
     fn mirror_change_counter(&self) -> u64 {
         self.grid.change_counter
     }
+    fn contents_change_counter(&self, _client_id: Option<ClientId>) -> u64 {
+        // A terminal pane's contents are the same for every client: its grid is
+        // the one it renders into, and every `should_render = true` on it goes
+        // through `Grid::mark_for_rerender` -> `note_change`.
+        self.grid.change_counter
+    }
 }
 
 impl TerminalPane {

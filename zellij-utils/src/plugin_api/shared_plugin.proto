@@ -18,6 +18,13 @@ message Slot {
 message EventContext {
   optional uint32 slot_id = 1;
   optional uint32 client_id = 2;
+  oneof caller_pane {
+    // the caller is a terminal pane with this id
+    uint32 caller_terminal_pane_id = 3;
+    // the caller is a plugin pane with this id
+    uint32 caller_plugin_pane_id = 4;
+  }
+  optional uint32 caller_tab_id = 5;
 }
 
 enum RenderKind {

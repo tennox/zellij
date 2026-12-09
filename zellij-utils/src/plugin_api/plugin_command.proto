@@ -276,6 +276,8 @@ enum CommandName {
   UnregisterSettingsEntry = 285;
   RemoteConnections = 286;
   RequestDiagnostics = 287;
+  SetSplitSize = 288;
+  OpenCommandPaneInNewTabUnfocused = 289;
 }
 
 message PluginCommand {
@@ -489,7 +491,18 @@ message PluginCommand {
     string register_settings_entry_payload = 226;
     string remote_connections_payload = 227;
     api.diagnostics.DiagnosticsRequest request_diagnostics_payload = 228;
+    SetSplitSizePayload set_split_size_payload = 229;
+    OpenCommandPanePayload open_command_pane_in_new_tab_unfocused_payload = 230;
   }
+}
+
+message SetSplitSizePayload {
+  PaneId pane_id = 1;
+  uint32 split_size = 2;
+}
+
+message SetSplitSizeResponse {
+  optional string error = 1; // absent => success
 }
 
 message GetSessionSuggestionsPayload {

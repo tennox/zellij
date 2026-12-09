@@ -222,6 +222,12 @@ impl<'a> PaneContentsAndUi<'a> {
                             raw_vte_output
                         ),
                     );
+                    // That instruction parks the host cursor at the pane origin,
+                    // and raw VTE is not a rendered asset (see
+                    // `Output::has_rendered_assets`), so the pass that wrote it may
+                    // have moved the cursor while having "drawn nothing".
+                    self.output
+                        .note_host_cursor_may_have_moved(clients.iter().copied());
                 }
             }
         } else if let Some(deadline) = self.pane.synchronized_render_deadline() {
@@ -266,6 +272,8 @@ impl<'a> PaneContentsAndUi<'a> {
                         raw_vte_output
                     ),
                 );
+                self.output
+                    .note_host_cursor_may_have_moved(std::iter::once(client_id));
             }
         }
         self.render_live_view_for_client(client_id, plugin_redrew)

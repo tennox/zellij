@@ -3381,6 +3381,10 @@ impl Grid {
         }
         self.output_buffer.update_all_lines();
         self.recompute_hover_tooltip();
+        // The highlights change the styling, i.e. `pane_contents_with_ansi`, so
+        // the change counter has to move or the ANSI variant of the pane render
+        // report would keep serving the pre-highlight string.
+        self.note_change();
     }
 
     /// Called by the server-side handler for ClearPaneHighlights.
@@ -5071,6 +5075,10 @@ impl Grid {
     }
     pub fn update_theme(&mut self, theme: Styling) {
         self.style.colors = theme.clone();
+        // A theme change alters the styling of every cell, i.e. what
+        // `pane_contents_with_ansi` renders, without touching the text. Bump the
+        // change counter so a pane render report built on it is not skipped.
+        self.note_change();
     }
     pub fn set_grapheme_mode_by_default(&mut self, grapheme_mode_by_default: bool) {
         self.grapheme_mode_by_default = grapheme_mode_by_default;

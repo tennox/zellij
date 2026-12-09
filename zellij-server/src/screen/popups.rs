@@ -1119,6 +1119,8 @@ impl Screen {
                 cli_client_id: client_id,
                 plugin_and_client_id: Some((plugin_id, client_id)),
                 notification_end: None,
+                caller_pane_id: None,
+                caller_tab_id: None,
             });
     }
     pub fn open_session_card(&mut self, client_id: ClientId) {

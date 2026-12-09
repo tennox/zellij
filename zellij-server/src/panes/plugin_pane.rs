@@ -995,6 +995,12 @@ impl Pane for PluginPane {
             .map(|g| g.pane_contents_with_ansi(get_full_scrollback, max_scrollback_lines))
             .unwrap_or_else(Default::default)
     }
+    fn contents_change_counter(&self, client_id: Option<ClientId>) -> u64 {
+        client_id
+            .and_then(|c| self.grids.get(&c))
+            .map(|grid| grid.change_counter)
+            .unwrap_or(0)
+    }
 }
 
 impl PluginPane {
@@ -1049,6 +1055,16 @@ impl PluginPane {
         vte_parser.feed(grid, &vte_bytes);
 
         self.should_render.insert(client_id, true);
+        // `write_bytes` clears the viewport and resets the cursor before feeding
+        // the bytes, so it changes what `pane_contents` returns even when the
+        // parser itself reports no change - and the pane render report only
+        // materializes a pane whose counter moved. `set_should_render` is
+        // deliberately not the bump: it also fires for focus, theme and
+        // force-render of every client, which would re-report every plugin pane
+        // on exactly the busy passes the delta gates.
+        if let Some(grid) = self.grids.get_mut(&client_id) {
+            grid.note_change();
+        }
     }
 
     fn display_request_permission_message(&self, plugin_permission: &PluginPermission) -> String {

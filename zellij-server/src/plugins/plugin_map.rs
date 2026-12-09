@@ -113,6 +113,14 @@ impl PluginMap {
             .map(|in_blocking_call| in_blocking_call.load(Ordering::SeqCst))
             .unwrap_or(false)
     }
+    /// The subscription set of every live instance, per-client and shared alike.
+    pub fn all_subscription_sets(&self) -> Vec<Arc<Mutex<Subscriptions>>> {
+        self.plugin_assets
+            .values()
+            .chain(self.shared_assets.values())
+            .map(|(_running_plugin, subscriptions, _workers)| subscriptions.clone())
+            .collect()
+    }
     pub fn shared_running_plugin(
         &self,
         instance_id: PluginId,
@@ -430,6 +438,11 @@ pub struct SharedEnv {
     pub clients: BTreeSet<ClientId>,
     pub visible_slots: HashMap<ClientId, HashSet<PluginId>>,
     pub last_events: HashMap<(EventType, Option<ClientId>), (Event, Option<SharedKeybinds>)>,
+    /// Render targets that were requested while their pane slot had no geometry
+    /// (rows/columns == 0, e.g. a pane that was just added but not yet laid out). They are
+    /// deferred here instead of being dropped, and flushed by `resize_job` and
+    /// `visibility_job` once geometry is available.
+    pub pending_render_targets: Vec<(PluginId, ClientId)>,
     pub in_blocking_call: Arc<AtomicBool>,
 }
 

@@ -10,6 +10,10 @@ use crate::panes::kitty_graphics::KittyHostSupport;
 mod pane_resizer_test_mock;
 
 #[cfg(test)]
+#[path = "./unit/tiled_panes_set_split_size_tests.rs"]
+mod tiled_panes_set_split_size_tests;
+
+#[cfg(test)]
 #[path = "./unit/pane_resizer_tests.rs"]
 mod pane_resizer_tests;
 
@@ -41,7 +45,7 @@ use zellij_utils::{
         layout::{Run, RunPluginOrAlias, SplitDirection},
         options::PaneFrameStyle,
     },
-    pane_size::{Offset, PaneGeom, Size, SizeInPixels, Viewport},
+    pane_size::{Dimension, Offset, PaneGeom, Size, SizeInPixels, Viewport},
 };
 
 use std::{
@@ -51,7 +55,16 @@ use std::{
     time::Instant,
 };
 
-fn pane_content_offset(position_and_size: &PaneGeom, viewport: &Viewport) -> (usize, usize) {
+/// Panes whose own rendering owns their edges: borderless panes whose content is a plugin
+/// grid (eg. shared plugin slots like a sidebar tree). For these we do not reserve their last
+/// column / bottom row as inter-pane boundary space: their grid covers the full pane geometry
+/// and the pane's own rendering owns its edge (the host's boundary renderer also skips their
+/// cells so it never paints over them - see Boundaries::set_plugin_pane_zones).
+fn pane_is_borderless_plugin_pane(pane: &Box<dyn Pane>) -> bool {
+    pane.borderless() && matches!(pane.pid(), PaneId::Plugin(_))
+}
+
+fn pane_content_offset_raw(position_and_size: &PaneGeom, viewport: &Viewport) -> (usize, usize) {
     // (columns_offset, rows_offset)
     // if the pane is not on the bottom or right edge on the screen, we need to reserve one space
     // from its content to leave room for the boundary between it and the next pane (if it doesn't
@@ -68,6 +81,19 @@ fn pane_content_offset(position_and_size: &PaneGeom, viewport: &Viewport) -> (us
         0
     };
     (columns_offset, rows_offset)
+}
+
+fn pane_content_offset(
+    pane_is_borderless_plugin_pane: bool,
+    position_and_size: &PaneGeom,
+    viewport: &Viewport,
+) -> (usize, usize) {
+    let (columns_offset, rows_offset) = pane_content_offset_raw(position_and_size, viewport);
+    if pane_is_borderless_plugin_pane {
+        (0, 0)
+    } else {
+        (columns_offset, rows_offset)
+    }
 }
 
 pub struct TiledPanes {
@@ -646,6 +672,7 @@ impl TiledPanes {
 
         self.set_pane_frames(self.pane_frame_style);
     }
+
     pub fn reapply_pane_frames(&mut self) {
         // same as set_pane_frames except it reapplies the current situation
         self.set_pane_frames(self.pane_frame_style);
@@ -716,8 +743,11 @@ impl TiledPanes {
                     });
                 } else {
                     let position_and_size = pane.current_geom();
-                    let (pane_columns_offset, pane_rows_offset) =
-                        pane_content_offset(&position_and_size, pane_viewport);
+                    let (pane_columns_offset, pane_rows_offset) = pane_content_offset(
+                        pane_is_borderless_plugin_pane(pane),
+                        &position_and_size,
+                        pane_viewport,
+                    );
                     let visible_member_title_rows = if draws_full_frames { 1 } else { 0 };
                     pane.set_content_offset(Offset {
                         top: visible_member_title_rows + reserved_rows,
@@ -744,8 +774,11 @@ impl TiledPanes {
                 {
                     position_and_size = *position_and_size_of_stack;
                 };
-                let (pane_columns_offset, pane_rows_offset) =
-                    pane_content_offset(&position_and_size, pane_viewport);
+                let (pane_columns_offset, pane_rows_offset) = pane_content_offset(
+                    pane_is_borderless_plugin_pane(pane),
+                    &position_and_size,
+                    pane_viewport,
+                );
                 let reserve_title_row = if draws_titles {
                     !pane_is_borderless && !single_selectable_tiled_pane && !is_one_liner_in_stack
                 } else {
@@ -1291,6 +1324,16 @@ impl TiledPanes {
             .filter(|(_, p)| p.selectable() && !p.borderless())
             .count();
         let omit_pane_title = self.pane_frame_style.draws_titles() && content_pane_count == 1;
+        // borderless plugin panes (eg. shared plugin slots) render their own edges - the
+        // host must not paint boundary characters anywhere inside their rect
+        let plugin_pane_zones: Vec<zellij_utils::pane_size::PaneGeom> = self
+            .panes
+            .iter()
+            .filter(|(pane_id, pane)| {
+                pane_is_borderless_plugin_pane(pane) && !self.panes_to_hide.contains(pane_id)
+            })
+            .map(|(_, pane)| pane.current_geom())
+            .collect();
         macro_rules! log_render_error {
             ($logged:expr, $failed:ident, $pane_id:expr, $err_context:expr, $result:expr) => {
                 if let Err(e) = $result {
@@ -1302,34 +1345,48 @@ impl TiledPanes {
             };
         }
         let mut panes_that_failed_to_render: HashSet<PaneId> = HashSet::new();
+        // A render for a watcher (`client_id_override`) writes into an `Output`
+        // whose pane render report is never delivered: it must not record
+        // anything as delivered, or the delta report loses those panes for good.
+        let record_delivery = client_id_override.is_none();
         for (kind, pane) in self.panes.iter_mut() {
             match kind {
                 PaneId::Terminal(_) => {
-                    output.add_pane_contents(
+                    let change_counter = pane.contents_change_counter(None);
+                    output.add_pane_contents_if_changed(
                         &connected_clients,
                         pane.pid(),
-                        pane.pane_contents(None, false, None),
+                        change_counter,
+                        record_delivery,
+                        || pane.pane_contents(None, false, None),
                     );
                     if output.collect_ansi_pane_contents {
-                        output.add_pane_contents_with_ansi(
+                        output.add_pane_contents_with_ansi_if_changed(
                             &connected_clients,
                             pane.pid(),
-                            pane.pane_contents_with_ansi(None, false, None),
+                            change_counter,
+                            record_delivery,
+                            || pane.pane_contents_with_ansi(None, false, None),
                         );
                     }
                 },
                 PaneId::Plugin(_) => {
                     for client_id in &connected_clients {
-                        output.add_pane_contents(
+                        let change_counter = pane.contents_change_counter(Some(*client_id));
+                        output.add_pane_contents_if_changed(
                             &[*client_id],
                             pane.pid(),
-                            pane.pane_contents(Some(*client_id), false, None),
+                            change_counter,
+                            record_delivery,
+                            || pane.pane_contents(Some(*client_id), false, None),
                         );
                         if output.collect_ansi_pane_contents {
-                            output.add_pane_contents_with_ansi(
+                            output.add_pane_contents_with_ansi_if_changed(
                                 &[*client_id],
                                 pane.pid(),
-                                pane.pane_contents_with_ansi(Some(*client_id), false, None),
+                                change_counter,
+                                record_delivery,
+                                || pane.pane_contents_with_ansi(Some(*client_id), false, None),
                             );
                         }
                     }
@@ -1466,6 +1523,7 @@ impl TiledPanes {
                                 .or_insert_with(|| {
                                     Boundaries::new(*self.viewport.borrow(), fallback_line_style)
                                 });
+                        boundaries.set_plugin_pane_zones(plugin_pane_zones.clone());
                         pane_contents_and_ui.render_pane_boundaries(
                             *client_id,
                             client_mode,
@@ -1481,6 +1539,7 @@ impl TiledPanes {
                                 .or_insert_with(|| {
                                     Boundaries::new(*self.viewport.borrow(), fallback_line_style)
                                 });
+                        boundaries.set_plugin_pane_zones(plugin_pane_zones.clone());
                         pane_contents_and_ui.render_pane_boundaries(
                             *client_id,
                             client_mode,
@@ -2192,6 +2251,103 @@ impl TiledPanes {
         Ok(())
     }
 
+    /// Pin the split size of `pane_id` to exactly `split_size` (columns for a pane split
+    /// horizontally, rows for a pane split vertically) by giving the pane a fixed size
+    /// constraint and re-laying out the grid with the pane resizer - the same layout
+    /// process used when applying layouts. The pane keeps its pinned size during
+    /// subsequent resizes and relayouts of the tab (the other panes share the remaining
+    /// space). This is not a percentage-adjusting resize: the split size is authoritative.
+    ///
+    /// Fails (and reverts) if the pane does not exist in this tab, is stacked, is fixed in
+    /// both dimensions, or if there is not enough room for the requested size.
+    pub fn set_pane_split_size(&mut self, pane_id: PaneId, split_size: usize) -> Result<()> {
+        let err_context = || format!("failed to set split size of pane {:?}", pane_id);
+        if self.panes_to_hide.contains(&pane_id) {
+            return Err(anyhow!("{:?} is currently hidden (fullscreen)", pane_id))
+                .with_context(err_context);
+        }
+        let (split_direction, previous_geom) = {
+            let pane_grid = TiledPaneGrid::new(
+                &mut self.panes,
+                &self.panes_to_hide,
+                *self.display_area.borrow(),
+                *self.viewport.borrow(),
+            );
+            let previous_geom = pane_grid
+                .get_pane_geom(&pane_id)
+                .with_context(|| format!("pane {:?} not found in the tiled pane grid", pane_id))?;
+            if previous_geom.is_stacked() {
+                return Err(anyhow!("{:?} is a stacked pane", pane_id)).with_context(err_context);
+            }
+            let split_direction = if !previous_geom.cols.is_fixed() {
+                SplitDirection::Horizontal
+            } else if !previous_geom.rows.is_fixed() {
+                SplitDirection::Vertical
+            } else {
+                return Err(anyhow!("{:?} is fixed in both dimensions", pane_id))
+                    .with_context(err_context);
+            };
+            (split_direction, previous_geom)
+        };
+        let mut target_geom = previous_geom;
+        match split_direction {
+            SplitDirection::Horizontal => target_geom.cols = Dimension::fixed(split_size),
+            SplitDirection::Vertical => target_geom.rows = Dimension::fixed(split_size),
+        };
+        let pane = self
+            .panes
+            .get_mut(&pane_id)
+            .with_context(|| format!("pane {:?} not found", pane_id))?;
+        pane.set_geom(target_geom);
+        self.relayout(split_direction);
+        // verify the pane actually received the requested size - an unsatisfiable layout
+        // (e.g. there is not enough room for the fixed size) is left unapplied by the pane
+        // resizer, in which case we revert the fixed constraint. Also verify the other
+        // panes were not squeezed below their minimum sizes.
+        let achieved = {
+            let pane_grid = TiledPaneGrid::new(
+                &mut self.panes,
+                &self.panes_to_hide,
+                *self.display_area.borrow(),
+                *self.viewport.borrow(),
+            );
+            pane_grid
+                .get_pane_geom(&pane_id)
+                .map(|geom| match split_direction {
+                    SplitDirection::Horizontal => geom.cols.as_usize() == split_size,
+                    SplitDirection::Vertical => geom.rows.as_usize() == split_size,
+                })
+                .unwrap_or(false)
+        };
+        let others_below_minimum = self
+            .panes
+            .iter()
+            .filter(|(pane_pid, _)| *pane_pid != &pane_id && !self.panes_to_hide.contains(pane_pid))
+            .any(|(_pane_pid, pane)| {
+                let geom = pane.current_geom();
+                geom.cols.as_usize() < pane.min_width()
+                    || geom.rows.as_usize() < pane.min_height()
+            });
+        for pane in self.panes.values_mut() {
+            resize_pty!(pane, self.os_api, self.senders, self.character_cell_size).non_fatal();
+        }
+        self.reset_boundaries();
+        if !achieved || others_below_minimum {
+            let pane = self
+                .panes
+                .get_mut(&pane_id)
+                .with_context(|| format!("pane {:?} not found", pane_id))?;
+            pane.set_geom(previous_geom);
+            self.relayout(split_direction);
+            return Err(anyhow!(
+                "could not reach a split size of {} for pane {:?} - not enough room in the tab",
+                split_size,
+                pane_id
+            ))
+            .with_context(err_context);
+        }
+        Ok(())
+    }
     pub fn focus_next_pane(&mut self, client_id: ClientId) {
         let Some(active_pane_id) = self.get_active_pane_id(client_id) else {
             return;
