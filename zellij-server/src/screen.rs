@@ -469,6 +469,9 @@ pub enum ScreenInstruction {
         tab_id: usize,
         response_channel: crossbeam::channel::Sender<Option<TabInfo>>,
     },
+    SessionName {
+        response_channel: crossbeam::channel::Sender<String>,
+    },
     PaneTabLookup {
         pane_id: PaneId,
         response_channel: crossbeam::channel::Sender<Option<usize>>, // stable tab id if found
@@ -744,7 +747,6 @@ pub enum ScreenInstruction {
         Option<NotificationEnd>,
     ),
     QueryTabNames(ClientId, Option<NotificationEnd>),
-    QueryPaneInfo(u32, ClientId, Option<NotificationEnd>),
     NewTiledPluginPane(
         RunPluginOrAlias,
         Option<String>,
@@ -1358,6 +1360,7 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::GetFocusedPaneInfo { .. } => ScreenContext::GetFocusedPaneInfo,
             ScreenInstruction::GetPaneInfo { .. } => ScreenContext::GetPaneInfo,
             ScreenInstruction::GetTabInfo { .. } => ScreenContext::GetTabInfo,
+            ScreenInstruction::SessionName { .. } => ScreenContext::SessionName,
             ScreenInstruction::PaneTabLookup { .. } => ScreenContext::PaneTabLookup,
             ScreenInstruction::SetPaneSplitSize { .. } => ScreenContext::SetPaneSplitSize,
             ScreenInstruction::EditScrollback(..) => ScreenContext::EditScrollback,
@@ -1514,7 +1517,6 @@ impl From<&ScreenInstruction> for ScreenContext {
             ScreenInstruction::OverrideLayout(..) => ScreenContext::OverrideLayout,
             ScreenInstruction::OverrideLayoutComplete(..) => ScreenContext::OverrideLayoutComplete,
             ScreenInstruction::QueryTabNames(..) => ScreenContext::QueryTabNames,
-            ScreenInstruction::QueryPaneInfo(..) => ScreenContext::QueryPaneInfo,
             ScreenInstruction::NewTiledPluginPane(..) => ScreenContext::NewTiledPluginPane,
             ScreenInstruction::NewFloatingPluginPane(..) => ScreenContext::NewFloatingPluginPane,
             ScreenInstruction::StartOrReloadPluginPane(..) => {
@@ -14654,67 +14656,17 @@ pub(crate) fn screen_thread_main(
                     .map(|tab| tab.name.clone())
                     .collect::<Vec<String>>();
 
-                // Drop completion_tx immediately - query action is complete
-                drop(completion_tx);
-
-                // Try non-blocking send to avoid blocking Screen thread
-                let _ = screen.bus.senders.try_send_to_server(ServerInstruction::Log(
-                    tab_names,
-                    client_id,
-                    None,
-                ));
+                // The completion must ride WITH the answer: the client is then released
+                // only after the server has delivered the lines. Dropping it here instead
+                // races the client's exit, which usually loses the answer (this action and
+                // `query-pane-info` both did).
+                screen
+                    .bus
+                    .senders
+                    .send_to_server(ServerInstruction::Log(tab_names, client_id, completion_tx))?;
             },
-            ScreenInstruction::QueryPaneInfo(raw_pane_id, client_id, completion_tx) => {
-                #[derive(serde::Serialize)]
-                struct PaneInfo {
-                    tab_name: String,
-                    tab_index: usize,
-                    pane_id: u32,
-                    pane_type: String,
-                    pane_name: String,
-                }
-
-                let target_pane_id = PaneId::Terminal(raw_pane_id);
-                let mut pane_info = None;
-
-                // Search through all tabs to find the one containing this pane
-                for tab in screen.get_tabs_mut().values() {
-                    if tab.get_all_pane_ids().contains(&target_pane_id) {
-                        let pane_name = tab.get_pane_with_id(target_pane_id)
-                            .map(|p| p.current_title())
-                            .unwrap_or_else(|| String::from(""));
-
-                        let pane_type = match target_pane_id {
-                            PaneId::Terminal(_) => "terminal",
-                            PaneId::Plugin(_) => "plugin",
-                        };
-
-                        let info = PaneInfo {
-                            tab_name: tab.name.clone(),
-                            tab_index: tab.position,
-                            pane_id: raw_pane_id,
-                            pane_type: pane_type.to_string(),
-                            pane_name,
-                        };
-
-                        let json = serde_json::to_string_pretty(&info)
-                            .unwrap_or_else(|e| format!("Error serializing pane info: {}", e));
-                        pane_info = Some(vec![json]);
-                        break;
-                    }
-                }
-
-                let info = pane_info.unwrap_or_else(|| vec![format!("Pane with ID {} not found", raw_pane_id)]);
-
-                // Drop completion_tx immediately - query action is complete
-                drop(completion_tx);
-
-                // Try non-blocking send to avoid blocking Screen thread
-                let _ = screen.bus.senders.try_send_to_server(ServerInstruction::Log(
-                    info,
-                    client_id,
-                    None,
-                ));
+            ScreenInstruction::SessionName { response_channel } => {
+                let _ = response_channel.send(screen.session_name.clone());
             },
             ScreenInstruction::NewTiledPluginPane(
                 run_plugin,

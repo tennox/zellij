@@ -2008,8 +2008,16 @@ pub enum CliAction {
     },
     /// Query all tab names
     QueryTabNames,
-    /// Query information about the current pane and its tab
-    QueryPaneInfo,
+    /// Query information about a pane and the tab it sits in
+    ///
+    /// Prints one JSON line: session_name, tab_id (stable), tab_position, tab_name,
+    /// pane_id, pane_type, pane_name. Defaults to the pane this command runs in
+    /// ($ZELLIJ_PANE_ID); exits 2 when that pane does not exist in the session.
+    QueryPaneInfo {
+        /// Pane id — `N`, `terminal_N` or `plugin_N`
+        #[clap(long, value_parser)]
+        pane_id: Option<String>,
+    },
     StartOrReloadPlugin {
         url: String,
         #[clap(short, long, value_parser)]

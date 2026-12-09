@@ -20,7 +20,7 @@ use zellij_utils::{
     channels::SenderWithContext,
     data::{
         BareKey, ConnectToSession, Direction, Event, GetFocusedPaneInfoResponse, InputMode,
-        KeyModifier, ListPanesResponse, ListTabsResponse, NewPanePlacement, PaneListEntry,
+        KeyModifier, ListPanesResponse, ListTabsResponse, NewPanePlacement, PaneInfo, PaneListEntry,
         ResizeStrategy, TabInfo, UnblockCondition,
     },
     envs,
@@ -1974,13 +1974,29 @@ fn route_action_with_origin(
                 .with_context(err_context)?;
         },
         Action::QueryPaneInfo(pane_id) => {
-            senders
-                .send_to_screen(ScreenInstruction::QueryPaneInfo(
-                    pane_id,
-                    cli_client_id.unwrap_or(client_id),
-                    Some(NotificationEnd::new(completion_tx)),
-                ))
-                .with_context(err_context)?;
+            // Answered on THIS thread, from the response channels: the reply must be
+            // written by the thread that releases the CLI client (below), otherwise it
+            // races the client's exit and is usually lost. See `QueryPaneInfoReply`.
+            match request_pane_query(&senders, pane_id) {
+                Some(reply) => {
+                    let json = serde_json::to_string(&reply).unwrap_or_else(|e| {
+                        format!("{{\"error\":\"failed to serialize pane info: {e}\"}}")
+                    });
+                    if cli_client_id.is_none() || os_input.is_none() {
+                        // Plugin-originated: there is no CLI client to print to, and a
+                        // plugin cannot receive ServerToClientMsg either. Keep the answer
+                        // in the log instead of dropping it without trace.
+                        log::warn!("query-pane-info answered into the void: {}", json);
+                    }
+                    send_output_to_client(cli_client_id, os_input.as_ref(), vec![json]);
+                },
+                None => send_error_to_client(
+                    cli_client_id,
+                    os_input.as_ref(),
+                    &format!("Pane {pane_id} not found"),
+                ),
+            }
+            drop(NotificationEnd::new(completion_tx));
         },
         Action::NewTiledPluginPane {
             plugin: run_plugin,
@@ -4050,6 +4066,101 @@ fn request_panes_from_screen(
             Ok(None)
         },
     }
+}
+
+/// Send one query to Screen and wait (bounded) for its answer.
+///
+/// The point of the response channel is ordering: the caller is the route thread, the
+/// thread that also releases the CLI client, so an answer obtained here is always
+/// delivered before the client is unblocked. A query that merely gets *logged* from
+/// the Screen thread has no such guarantee.
+fn screen_query<T, F>(label: &'static str, send: F) -> Option<T>
+where
+    F: FnOnce(crossbeam::channel::Sender<T>) -> Result<()>,
+{
+    use crossbeam::channel::{unbounded, RecvTimeoutError};
+    use std::time::Duration;
+
+    let (response_sender, response_receiver) = unbounded();
+    if let Err(e) = send(response_sender) {
+        log::error!("Failed to query {}: {:?}", label, e);
+        return None;
+    }
+    match response_receiver.recv_timeout(Duration::from_secs(1)) {
+        Ok(value) => Some(value),
+        Err(RecvTimeoutError::Timeout) => {
+            log::error!("{} timed out waiting for Screen response", label);
+            None
+        },
+        Err(RecvTimeoutError::Disconnected) => {
+            log::error!("{} channel disconnected", label);
+            None
+        },
+    }
+}
+
+fn request_pane_info_from_screen(senders: &ThreadSenders, pane_id: PaneId) -> Option<PaneInfo> {
+    screen_query("GetPaneInfo", |response_channel| {
+        senders.send_to_screen(ScreenInstruction::GetPaneInfo {
+            pane_id,
+            response_channel,
+        })
+    })
+    .flatten()
+}
+
+fn request_tab_info_from_screen(senders: &ThreadSenders, tab_id: usize) -> Option<TabInfo> {
+    screen_query("GetTabInfo", |response_channel| {
+        senders.send_to_screen(ScreenInstruction::GetTabInfo {
+            tab_id,
+            response_channel,
+        })
+    })
+    .flatten()
+}
+
+fn request_session_name_from_screen(senders: &ThreadSenders) -> Option<String> {
+    screen_query("SessionName", |response_channel| {
+        senders.send_to_screen(ScreenInstruction::SessionName { response_channel })
+    })
+}
+
+/// The CLI-facing answer of `query-pane-info`: one self-contained line, so a caller
+/// never has to ask a second question (which session, which stable tab). The ids are
+/// the ones every other surface keys on — `tab_id` is the stable tab id (NOT the
+/// physical strip position, which `tab_position` carries alongside).
+#[derive(serde::Serialize)]
+struct QueryPaneInfoReply {
+    session_name: String,
+    tab_id: usize,
+    tab_position: usize,
+    tab_name: String,
+    pane_id: String,
+    pane_type: &'static str,
+    pane_name: String,
+}
+
+fn request_pane_query(
+    senders: &ThreadSenders,
+    pane_id: zellij_utils::data::PaneId,
+) -> Option<QueryPaneInfoReply> {
+    let server_pane_id: PaneId = pane_id.into();
+    let pane_info = request_pane_info_from_screen(senders, server_pane_id)?;
+    let tab_id = query_tab_of_pane(senders, server_pane_id)?;
+    let tab_info = request_tab_info_from_screen(senders, tab_id)?;
+    Some(QueryPaneInfoReply {
+        session_name: request_session_name_from_screen(senders)?,
+        tab_id: tab_info.tab_id,
+        tab_position: tab_info.position,
+        tab_name: tab_info.name,
+        pane_id: pane_id.to_string(),
+        pane_type: if pane_info.is_plugin {
+            "plugin"
+        } else {
+            "terminal"
+        },
+        pane_name: pane_info.title,
+    })
 }
 
 /// Resolve the stable tab id containing `pane_id` by querying Screen. Returns `None` if the

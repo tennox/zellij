@@ -2331,7 +2331,9 @@ impl From<crate::input::actions::Action>
                 ActionType::QueryTabNames(QueryTabNamesAction {})
             },
             crate::input::actions::Action::QueryPaneInfo(pane_id) => {
-                ActionType::QueryPaneInfo(QueryPaneInfoAction { pane_id })
+                ActionType::QueryPaneInfo(QueryPaneInfoAction {
+                    pane_id: Some(pane_id.into()),
+                })
             },
             crate::input::actions::Action::NewTiledPluginPane {
                 plugin,
@@ -3444,7 +3446,12 @@ impl TryFrom<crate::client_server_contract::client_server_contract::Action>
             },
             ActionType::QueryTabNames(_) => Ok(crate::input::actions::Action::QueryTabNames),
             ActionType::QueryPaneInfo(action) => {
-                Ok(crate::input::actions::Action::QueryPaneInfo(action.pane_id))
+                Ok(crate::input::actions::Action::QueryPaneInfo(
+                    action
+                        .pane_id
+                        .ok_or_else(|| anyhow!("QueryPaneInfo missing pane_id"))?
+                        .try_into()?,
+                ))
             },
             ActionType::NewTiledPluginPane(new_tiled_plugin_action) => {
                 Ok(crate::input::actions::Action::NewTiledPluginPane {

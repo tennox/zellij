@@ -778,7 +778,12 @@ enum KeyModifier {
 }
 
 message QueryPaneInfoPayload {
-  uint32 pane_id = 1;
+  // Fork-only field whose shape changed from uint32 to a message on the same
+  // tag: a plugin (or CLI) built before that change cannot talk to a server
+  // built after it, and vice versa, for this one action. That is deliberate —
+  // the alternatives are worse: absent-or-zero would answer about pane
+  // terminal_0 instead of failing. Deploy server and clients together.
+  PaneId pane_id = 1;
 }
 
 message RenameTabByIndexPayload {
