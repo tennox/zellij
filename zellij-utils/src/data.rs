@@ -3685,6 +3685,72 @@ impl PaneRenderReport {
             p.insert(pane_id, pane_contents.clone());
         }
     }
+    /// Merge `other` into this report, newest contents winning per (client, pane).
+    ///
+    /// The two places that hold more than one report use this instead of
+    /// queueing or replacing: `Screen` merges the reports of the passes it could
+    /// not hand over yet (one pending report, never a backlog), and the plugin
+    /// bridge merges each incoming report into its last-known map (a report only
+    /// carries the panes that changed, so replacing would forget every pane it
+    /// does not mention). Entries are moved, not cloned.
+    pub fn merge(&mut self, other: PaneRenderReport) {
+        Self::merge_maps(
+            &mut self.all_pane_contents,
+            other.all_pane_contents,
+        );
+        Self::merge_maps(
+            &mut self.all_pane_contents_with_ansi,
+            other.all_pane_contents_with_ansi,
+        );
+    }
+    fn merge_maps(
+        target: &mut HashMap<ClientId, HashMap<PaneId, PaneContents>>,
+        source: HashMap<ClientId, HashMap<PaneId, PaneContents>>,
+    ) {
+        for (client_id, panes) in source {
+            match target.get_mut(&client_id) {
+                Some(target_panes) => {
+                    target_panes.extend(panes);
+                },
+                None => {
+                    target.insert(client_id, panes);
+                },
+            }
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.all_pane_contents.is_empty() && self.all_pane_contents_with_ansi.is_empty()
+    }
+    /// Drop everything this report knows about a pane, for both content maps.
+    pub fn remove_pane(&mut self, pane_id: PaneId) {
+        for panes in self.all_pane_contents.values_mut() {
+            panes.remove(&pane_id);
+        }
+        for panes in self.all_pane_contents_with_ansi.values_mut() {
+            panes.remove(&pane_id);
+        }
+        self.all_pane_contents.retain(|_, panes| !panes.is_empty());
+        self.all_pane_contents_with_ansi
+            .retain(|_, panes| !panes.is_empty());
+    }
+    /// Drop everything this report knows about a client.
+    pub fn remove_client(&mut self, client_id: ClientId) {
+        self.all_pane_contents.remove(&client_id);
+        self.all_pane_contents_with_ansi.remove(&client_id);
+    }
+    /// Rough serialized size of the report's contents, for the bound on the
+    /// coalesced report in `Screen`. Only the contents matter: the keys are
+    /// bounded by panes \u00d7 clients.
+    pub fn approx_bytes(&self) -> usize {
+        Self::approx_map_bytes(&self.all_pane_contents)
+            + Self::approx_map_bytes(&self.all_pane_contents_with_ansi)
+    }
+    fn approx_map_bytes(map: &HashMap<ClientId, HashMap<PaneId, PaneContents>>) -> usize {
+        map.values()
+            .flat_map(|panes| panes.values())
+            .map(|pane_contents| pane_contents.approx_bytes())
+            .sum()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -3697,6 +3763,17 @@ pub struct PaneContents {
     pub viewport: Vec<String>,
     pub selected_text: Option<SelectedText>,
     pub cursor: Option<(usize, usize)>,
+}
+
+impl PaneContents {
+    /// Rough size of the text this pane contents carries. Used to keep the
+    /// coalesced pane render report bounded; it does not need to be exact.
+    pub fn approx_bytes(&self) -> usize {
+        let lines_bytes = |lines: &Vec<String>| lines.iter().map(|line| line.len()).sum::<usize>();
+        lines_bytes(&self.viewport)
+            + lines_bytes(&self.lines_above_viewport)
+            + lines_bytes(&self.lines_below_viewport)
+    }
 }
 
 fn extract_text_by_columns(line: &str, start_col: usize, end_col: usize) -> String {
@@ -6689,5 +6766,79 @@ mod hidden_bars_tests {
         assert!(!bar_shows_mode(TAB_BAR));
         assert_eq!(bar_role_label(STATUS_BAR), Some("status bar"));
         assert_eq!(bar_role_label("my-bar"), None);
+    }
+}
+
+#[cfg(test)]
+mod pane_render_report_tests {
+    use super::*;
+
+    fn pane_contents(line: &str) -> PaneContents {
+        PaneContents {
+            viewport: vec![line.to_owned()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn merge_keeps_the_newest_contents_per_pane_and_both_maps() {
+        let mut older = PaneRenderReport::default();
+        older.add_pane_contents(&[1], PaneId::Terminal(1), pane_contents("old"));
+        older.add_pane_contents(&[1], PaneId::Terminal(2), pane_contents("two"));
+        older.add_pane_contents_with_ansi(&[1], PaneId::Terminal(1), pane_contents("old ansi"));
+
+        let mut newer = PaneRenderReport::default();
+        newer.add_pane_contents(&[1], PaneId::Terminal(1), pane_contents("new"));
+        newer.add_pane_contents(&[2], PaneId::Terminal(3), pane_contents("three"));
+
+        older.merge(newer);
+
+        let client_one = older.all_pane_contents.get(&1).expect("client 1");
+        assert_eq!(client_one.get(&PaneId::Terminal(1)), Some(&pane_contents("new")));
+        assert_eq!(
+            client_one.get(&PaneId::Terminal(2)),
+            Some(&pane_contents("two")),
+            "a pane the newer report does not mention survives the merge"
+        );
+        assert_eq!(
+            older
+                .all_pane_contents
+                .get(&2)
+                .and_then(|panes| panes.get(&PaneId::Terminal(3))),
+            Some(&pane_contents("three")),
+            "a client only the newer report knows about is added"
+        );
+        assert_eq!(
+            older
+                .all_pane_contents_with_ansi
+                .get(&1)
+                .and_then(|panes| panes.get(&PaneId::Terminal(1))),
+            Some(&pane_contents("old ansi")),
+            "the ansi map is merged separately"
+        );
+    }
+
+    #[test]
+    fn an_empty_report_merges_to_nothing_and_knows_it_is_empty() {
+        let mut report = PaneRenderReport::default();
+        assert!(report.is_empty());
+        report.merge(PaneRenderReport::default());
+        assert!(report.is_empty());
+
+        let mut with_a_pane = PaneRenderReport::default();
+        with_a_pane.add_pane_contents(&[1], PaneId::Terminal(1), pane_contents("one"));
+        assert!(!with_a_pane.is_empty());
+        assert!(with_a_pane.approx_bytes() > 0);
+    }
+
+    #[test]
+    fn remove_pane_forgets_it_for_every_client_and_map() {
+        let mut report = PaneRenderReport::default();
+        report.add_pane_contents(&[1, 2], PaneId::Terminal(1), pane_contents("one"));
+        report.add_pane_contents_with_ansi(&[1], PaneId::Terminal(1), pane_contents("one ansi"));
+
+        report.remove_pane(PaneId::Terminal(1));
+
+        assert!(report.is_empty());
     }
 }
