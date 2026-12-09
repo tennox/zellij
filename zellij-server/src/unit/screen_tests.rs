@@ -18727,6 +18727,42 @@ fn render_for_watcher(screen: &mut Screen) {
 }
 
 #[test]
+fn removing_a_client_the_screen_knows_as_a_watcher_prunes_the_watcher() {
+    let watcher_size = Size { cols: 80, rows: 20 };
+    let (mut screen, _tty_stdin_bytes, server_receiver) = watcher_screen(watcher_size, false);
+    while server_receiver.try_recv().is_ok() {}
+
+    // A watcher whose render delivery failed reaches `Screen` as a plain
+    // `RemoveClient` (the router cannot tell it apart on that path), so the
+    // watcher entry has to go in the same removal.
+    screen.remove_client(WATCHER_CLIENT).expect("TEST");
+
+    assert!(
+        !screen.watcher_clients.contains_key(&WATCHER_CLIENT),
+        "a removed watcher must not stay in `watcher_clients`: `has_watchers` would keep the \
+         watcher phase alive, rendering, serializing and trying to deliver a frame for it on every \
+         dirty pass for the rest of the session"
+    );
+    assert_ne!(
+        screen
+            .client_observations()
+            .get(&WATCHER_CLIENT)
+            .map(|client| client.is_watcher),
+        Some(true),
+        "a pruned watcher must not still report itself as one"
+    );
+
+    // And no further render attempts for it.
+    while server_receiver.try_recv().is_ok() {}
+    emit_bytes_from_pane(&mut screen, FOLLOWED_CLIENT, 1, b"change".to_vec());
+    screen.render_to_clients().expect("TEST");
+    assert!(
+        rendered_payload_for_client(&server_receiver, WATCHER_CLIENT).is_none(),
+        "a pass after the watcher was pruned must not render for it"
+    );
+}
+
+#[test]
 fn a_structured_watcher_smaller_than_the_followed_client_is_cropped() {
     let watcher_size = Size { cols: 60, rows: 10 };
     let (mut screen, _tty_stdin_bytes, server_receiver) = watcher_screen(watcher_size, true);
@@ -21678,6 +21714,70 @@ fn a_handled_report_releases_the_coalesced_one() {
             .values()
             .any(|panes| panes.contains_key(&zellij_utils::data::PaneId::Terminal(1))),
         "the flushed report carries what the deferred pass materialized"
+    );
+}
+
+#[test]
+fn a_report_that_cannot_be_queued_is_not_recorded_and_does_not_latch() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, _tty_stdin_bytes, _server_receiver) =
+        create_new_screen_with_capture(size, true, true, true, true);
+    new_tab(&mut screen, 1, 0);
+    let pane = zellij_utils::data::PaneId::Terminal(1);
+    let record = (1, pane);
+
+    let plugin_receiver = install_plugin_report_capture(&mut screen);
+    screen.render_to_clients().expect("TEST");
+    assert_eq!(drain_pane_render_reports(&plugin_receiver).len(), 1);
+
+    // A later pass, deferred behind the report that is still in flight.
+    emit_bytes_from_pane(&mut screen, 1, 1, b"change".to_vec());
+    screen.render_to_clients().expect("TEST");
+    assert!(
+        !screen.pending_pane_render_report.is_empty(),
+        "the second pass must be waiting for the in-flight one"
+    );
+    let recorded_before = screen.pane_contents_records.get(&record).copied();
+
+    // The plugin thread is gone by the time the deferred report is released.
+    drop(plugin_receiver);
+    screen.bus.senders.should_silently_fail = false;
+    screen.pane_render_report_in_flight = false; // the reply that never comes
+    screen.flush_pane_render_report();
+
+    assert!(
+        !screen.pane_render_report_in_flight,
+        "a report that never left must not hold the in-flight slot: `PaneRenderReportHandled` \
+         only ever comes back for a report that was received, so latching it stops every later \
+         report for the rest of the session"
+    );
+    assert_eq!(
+        screen.pane_contents_records.get(&record).copied(),
+        recorded_before,
+        "no pane may be recorded as delivered for a report that reached nobody, or its delta is \
+         suppressed from every later report"
+    );
+    assert!(
+        screen.pending_pane_contents_records.is_empty(),
+        "the records staged for a report that never left must not be committed with the next one"
+    );
+
+    // A working plugin thread again: the next pass re-materializes and delivers.
+    let plugin_receiver = install_plugin_report_capture(&mut screen);
+    screen.bus.senders.should_silently_fail = true;
+    screen.render_to_clients().expect("TEST");
+    let reports = drain_pane_render_reports(&plugin_receiver);
+    assert_eq!(
+        reports.len(),
+        1,
+        "the report the failed send could not deliver must be retried, not swallowed"
+    );
+    assert!(
+        reports[0]
+            .all_pane_contents
+            .values()
+            .any(|panes| panes.contains_key(&pane)),
+        "the retried report carries the panes that were never recorded as delivered"
     );
 }
 

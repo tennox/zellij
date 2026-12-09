@@ -7531,6 +7531,12 @@ impl Screen {
         self.client_sizes.remove(&client_id);
         self.client_display_slots.borrow_mut().remove(&client_id);
         self.release_structured_render_state(client_id);
+        // A watcher whose render delivery failed arrives here as a plain
+        // `RemoveClient`; `RemoveWatcherClient` is a different instruction. Drop
+        // the watcher entry as well, or `has_watchers` stays true forever and
+        // every dirty pass renders, serializes and fails to deliver a frame for
+        // a client that is gone.
+        self.watcher_clients.remove(&client_id);
         self.pane_render_subscribers.remove(&client_id);
         // The report is per client: a departed client's entries are materialized
         // by nobody, and its recorded counters would otherwise live as long as the
@@ -11224,21 +11230,53 @@ impl Screen {
         self.flush_pane_render_report();
     }
     /// Hand the pending report to the plugin thread, unless one is still in
-    /// flight. Records the panes it carries as delivered.
+    /// flight. Records the panes it carries as delivered - and only when the
+    /// report actually left.
     fn flush_pane_render_report(&mut self) {
         if self.pane_render_report_in_flight || self.pending_pane_render_report.is_empty() {
             return;
         }
-        for (client_and_pane, change_counter) in self.pending_pane_contents_records.drain() {
-            self.pane_contents_records
-                .insert(client_and_pane, change_counter);
-        }
         let report = std::mem::take(&mut self.pending_pane_render_report);
-        self.pane_render_report_in_flight = true;
-        let _ = self
+        match self
             .bus
             .senders
-            .send_to_plugin(PluginInstruction::PaneRenderReport(report));
+            .send_to_plugin(PluginInstruction::PaneRenderReport(report))
+        {
+            Ok(()) => {
+                for (client_and_pane, change_counter) in self.pending_pane_contents_records.drain()
+                {
+                    self.pane_contents_records
+                        .insert(client_and_pane, change_counter);
+                }
+                self.pane_render_report_in_flight = true;
+            },
+            Err(e) => {
+                // The plugin thread is gone, so this report reached nobody: do not
+                // record its panes as delivered and do not latch `in_flight`.
+                // Committing them would suppress those panes from every later
+                // (delta) report, and latching the slot would stop reports for the
+                // rest of the session - `PaneRenderReportHandled` only ever comes
+                // back for a report that was received. The staged records go with
+                // the report (a record must never describe a report it was not in),
+                // and because nothing is committed the next pass materializes those
+                // panes again and retries.
+                self.pending_pane_contents_records.clear();
+                self.warn_pane_render_report_undeliverable(&e);
+            },
+        }
+    }
+    fn warn_pane_render_report_undeliverable(&mut self, error: &anyhow::Error) {
+        let now = Instant::now();
+        if let Some(last_warning) = self.last_pane_render_report_deferred_warning {
+            if now.duration_since(last_warning) < PANE_RENDER_REPORT_DEFERRED_WARNING_INTERVAL {
+                return;
+            }
+        }
+        self.last_pane_render_report_deferred_warning = Some(now);
+        log::error!(
+            "failed to hand a pane render report to the plugin thread, keeping it pending: {}",
+            error
+        );
     }
     fn warn_pending_pane_render_report_dropped(&mut self, bytes: usize) {
         let now = Instant::now();

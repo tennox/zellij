@@ -2240,12 +2240,13 @@ impl WasmBridge {
             self.update_plugins(updates, shutdown_sender.clone())?;
         }
 
-        // Merge rather than replace. A report only carries the panes that changed,
-        // so replacing would forget every pane it does not mention: the next report
-        // for such a pane would diff against nothing and read as changed, which is
-        // the plugin self-feed this map is here to stop.
+        // Merge rather than replace, and do it before handing the report to the
+        // subscribers: an update that fails must not leave the last-known map
+        // without the panes `Screen` just recorded as delivered.
         match self.previous_pane_render_report.as_mut() {
-            Some(previous_pane_render_report) => previous_pane_render_report.merge(pane_render_report),
+            Some(previous_pane_render_report) => {
+                previous_pane_render_report.merge(pane_render_report)
+            },
             None => self.previous_pane_render_report = Some(pane_render_report),
         }
         Ok(())

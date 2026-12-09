@@ -1751,6 +1751,10 @@ impl SessionState {
     /// can proceed.
     pub fn remove_client(&mut self, client_id: ClientId) -> Vec<u32> {
         self.clients.remove(&client_id);
+        // A removed client is no longer a watcher, whichever path removed it
+        // (`RemoveWatcherClient` is only one of them - a failed render delivery
+        // reaches `Screen` as a plain `RemoveClient`).
+        self.watchers.remove(&client_id);
         self.pipes.retain(|_p_id, c_id| c_id != &client_id);
         self.clear_last_active_client(client_id);
         let stuck: Vec<u32> = self

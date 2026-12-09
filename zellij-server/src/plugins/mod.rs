@@ -1749,9 +1749,19 @@ pub(crate) fn plugin_thread_main(
                     .non_fatal();
             },
             PluginInstruction::PaneRenderReport(pane_render_report) => {
-                wasm_bridge
-                    .handle_pane_render_report(pane_render_report, shutdown_send.clone())
-                    .non_fatal();
+                // `Handled` goes out even when a subscriber failed to take the
+                // report: it is what releases the screen thread's in-flight slot,
+                // and a report this thread will not retry must not wedge the
+                // pipeline for the rest of the session. The failure itself is
+                // logged instead of swallowed.
+                if let Err(e) =
+                    wasm_bridge.handle_pane_render_report(pane_render_report, shutdown_send.clone())
+                {
+                    log::error!(
+                        "failed to hand a pane render report to the subscribed plugins: {}",
+                        e
+                    );
+                }
                 // The screen thread holds at most one report in flight and one
                 // merged pending; this is what releases the next one, so a report
                 // is never waiting for the next pass to be delivered.
