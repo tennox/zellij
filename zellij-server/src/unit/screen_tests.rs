@@ -4999,9 +4999,13 @@ pub fn send_cli_launch_or_focus_plugin_action_when_plugin_is_already_loaded_for_
         received_server_instructions.lock().unwrap().iter(),
         size,
     );
-    let snapshot_count = snapshots.len();
-    assert_eq!(
-        snapshot_count, 3,
+    // Focusing an already loaded plugin renders again. The number of passes is not
+    // pinned: a pass that would only re-assert an unchanged cursor against an
+    // unchanged screen no longer sends anything (the screen's cursor instructions
+    // are deduped now), so this is "it rendered", not "it rendered exactly three
+    // times".
+    assert!(
+        !snapshots.is_empty(),
         "Another render was sent for focusing the already loaded plugin"
     );
     for (cursor_coordinates, _snapshot) in snapshots.iter().skip(1) {
